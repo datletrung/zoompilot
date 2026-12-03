@@ -4,6 +4,8 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import numpy as np
 
 from opendbc.sunnypilot.car.lateral_tune import get_steer_rail_schedule
@@ -11,13 +13,14 @@ from opendbc.sunnypilot.car.stock_ecu import OWNED, TAKEOVER_BRANDS
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.demand import needs_icbm
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.icbm_latch import icbm_active
+from openpilot.selfdrive.ui.sunnypilot.onroad.lead_shown import LeadShown
 
 
 
 class UIStateZP:
   """zoompilot's additions to UIStateSP: jetlink's snapshot and the USB port it holds, the
   torque bar's rail scale, the ICBM start lock, the brand the settings gate on, Set Speed Assist's
-  switch and the home screens' model name."""
+  switch, the home screens' model name and the held lead."""
 
   def __init__(self):
     self.icbm_start_locked: bool = False
@@ -28,6 +31,8 @@ class UIStateZP:
     # Jetlink holds the USB port, so ADB is off and its toggle greyed out
     self.adb_blocked: bool = False
     self._accelerator_state_name: str = 'none'
+    # deviceState's chestnutPresent, copied in update() for the params thread
+    self._device_chestnut_present: bool = False
     # carOutput's applied torque on a scale where the EPS rail is +-1, for the torque bar and
     # lane lines: a torque tune saturates at the rail, below the carcontroller's full scale
     self.torque_utilization: float = 0.0
@@ -42,12 +47,18 @@ class UIStateZP:
     self.lane_center_gauge: bool = False
     # the 3X's confidence ball
     self.confidence_ball: bool = False
+    # the planner's lead, held like the dash's lead icon, for the onroad lead car
+    self.lead_shown: bool = False
+    self._lead_shown = LeadShown()
 
   def update(self) -> None:
     # read where sm is updated, so the params thread never touches a message
     self._accelerator_state_name = str(self.sm['modelDataV2SP'].zoompilot.acceleratorState)
+    self._device_chestnut_present = bool(self.sm['deviceState'].chestnutPresent)
     self._update_torque_utilization()
     self._update_icbm_start_lock()
+    lead = self.sm.alive['longitudinalPlan'] and self.sm['longitudinalPlan'].hasLead
+    self.lead_shown = self._lead_shown.update(lead, self.started, time.monotonic())
 
   def update_params(self) -> None:
     self.speed_assist = self.params.get_bool("ExperimentalModeSetSpeed")
@@ -56,7 +67,7 @@ class UIStateZP:
     self.confidence_ball = self.params.get_bool("ConfidenceBall")
     self._steer_rail_schedule = get_steer_rail_schedule(self.CP) if self.CP is not None else None
     # on the 5 Hz params pass, not per frame in a layout; a fitted chestnut owns chestnut_state
-    self.jetlink = None if self.sm['deviceState'].chestnutPresent else jetlink_adapter.status()
+    self.jetlink = None if self._device_chestnut_present else jetlink_adapter.status()
     self._enforce_usb_port()
     # the Jetson configures the gadget ~25 s after a cold boot, after the one-shot
     # usb_unknown decision; recognising it late still clears "unknown"

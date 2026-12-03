@@ -23,7 +23,7 @@ MODEL_ACCEL = 0.
 
 def lead_mpc(mpc, accel: float) -> None:
   """The MPC holding a lead's gap at a steady accel, below the cruise candidate."""
-  def update(radarstate, personality=None):
+  def update(model, radarstate, personality=None):
     mpc.v_solution = mpc.x0[1] + accel * T_IDXS_MPC
     mpc.a_solution = np.full(len(T_IDXS_MPC), accel)
     mpc.j_solution = np.zeros(len(T_IDXS_MPC) - 1)
@@ -34,7 +34,7 @@ def lead_mpc(mpc, accel: float) -> None:
 def no_lead_mpc(mpc) -> None:
   """The MPC with no lead chases its synthetic fast lead: the logged candidate sits near +2 m/s^2
   (p50 1.98), far above anything the floor asks for. Stub that rather than depend on the solver."""
-  def update(radarstate, personality=None):
+  def update(model, radarstate, personality=None):
     mpc.v_solution = mpc.x0[1] + 2. * T_IDXS_MPC
     mpc.a_solution = np.full(len(T_IDXS_MPC), 2.)
     mpc.j_solution = np.zeros(len(T_IDXS_MPC) - 1)
@@ -125,3 +125,16 @@ def test_boost_only_with_assist_off():
   assert on.e2e_set_speed.inhibit == Inhibit.none
   assert on.output_a_target == pytest.approx(unboosted.output_a_target)
   assert on.e2e_set_speed.lift == pytest.approx(unboosted.e2e_set_speed.lift)
+
+
+def test_no_boost_on_the_frame_the_assist_switches_on():
+  # the toggle is read on the planner's first frame: the boost gate must already see it on
+  on = run_planner(True, frames=1, boost=0.5)
+  unboosted = run_planner(True, frames=1, boost=0.)
+  assert on.e2e_set_speed.enabled
+  assert on.output_a_target == pytest.approx(unboosted.output_a_target)
+
+
+def test_one_planner_frame_is_one_controller_frame():
+  planner = run_planner(True, frames=3)
+  assert planner.e2e_set_speed.frame == 2
