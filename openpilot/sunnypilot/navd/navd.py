@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """
 Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
@@ -17,6 +18,7 @@ With waypoints:
 With a Mapbox token sent from the phone (MapboxToken param, see mapbox.py) every route request goes straight to
 Mapbox with it; without one navd keeps upstream's choice: the MAPBOX_TOKEN variable, else comma's proxy.
 """
+
 import numpy as np
 import requests
 
@@ -46,20 +48,33 @@ def leg_steps(legs) -> list:
 class RouteEngineSP(RouteEngine):
   def __init__(self, sm, pm, params=None):
     super().__init__(sm, pm, params)
-    self.nav_waypoints = ()  # the waypoints of the current route, (longitude, latitude, via)
-    # upstream's choice, used while no token is saved from the phone
+    self.nav_waypoints = ()
+
+    # Preserve upstream authentication so it can be restored if the saved token is removed.
     self.upstream_mapbox_token = self.mapbox_token
     self.upstream_mapbox_host = self.mapbox_host
+    self.upstream_api = self.api
 
   def select_mapbox_token(self):
-    """Before each route request: the token saved from the phone, which can change while navd runs."""
+    """
+    Select authentication before each route request.
+
+    A saved Mapbox token must be used directly against Mapbox. In that case,
+    disable the upstream Comma API client, otherwise upstream calculate_route()
+    will replace the saved token with a Comma proxy token.
+
+    If no saved token exists, restore upstream's original authentication.
+    """
     saved_token = self.params.get(MAPBOX_TOKEN_PARAM)
+
     if saved_token:
       self.mapbox_token = saved_token
       self.mapbox_host = MAPBOX_HOST
+      self.api = None
     else:
       self.mapbox_token = self.upstream_mapbox_token
       self.mapbox_host = self.upstream_mapbox_host
+      self.api = self.upstream_api
 
   def recompute_route(self, gps_ok: bool):
     if self.last_position is None:
@@ -67,27 +82,32 @@ class RouteEngineSP(RouteEngine):
 
     destination = self.params.get(DESTINATION_PARAM)
     waypoints = self.drop_passed_waypoints(destination, waypoints_from_param(destination))
+
     if not waypoints and not self.nav_waypoints:
       super().recompute_route(gps_ok)
       return
+
     if destination is None:
-      super().recompute_route(gps_ok)  # clears the route
+      super().recompute_route(gps_ok)
       return
+
     new_destination = (destination['longitude'], destination['latitude'])
 
-    # Same rules as upstream: no recompute while the GPS drifts in tunnels, and at most one every RECOMPUTE_HOLD
+    # Same rules as upstream: no recompute while the GPS drifts in tunnels,
+    # and at most one every RECOMPUTE_HOLD.
     if not gps_ok and self.step_idx is not None:
       return
 
     self.recompute_hold -= 1
     changed = new_destination != self.nav_destination or waypoints != self.nav_waypoints
+
     if (self.should_recompute() or changed) and self.recompute_hold <= 0:
       self.recompute_hold = RECOMPUTE_HOLD
       self.calculate_route(new_destination, waypoints)
       self.reroute_counter = 0
 
   def drop_passed_waypoints(self, destination, waypoints):
-    """The waypoints still ahead: up to the last one within PASSED_DISTANCE they are dropped, here and in the param."""
+    """Drop waypoints already passed, including them from the stored destination parameter."""
     if not waypoints or self.last_position is None:
       return waypoints
 
@@ -95,27 +115,37 @@ class RouteEngineSP(RouteEngine):
     for index, (longitude, latitude, _) in enumerate(waypoints):
       if np.linalg.norm(local_meters((longitude, latitude), self.last_position)) < PASSED_DISTANCE:
         passed = index + 1
+
     if passed == 0:
       return waypoints
 
     remaining = waypoints[passed:]
     cloudlog.warning(f"Passed {passed} waypoint(s), {len(remaining)} left")
-    # the route already goes past them: dropping them must not trigger a new route request
+
+    # The current route already passes these points, so dropping them must not
+    # trigger another route request.
     if self.nav_waypoints == waypoints:
       self.nav_waypoints = remaining
+
     self.params.put(DESTINATION_PARAM, param_with_waypoints(destination, remaining))
     return remaining
 
   def calculate_route(self, destination, waypoints=()):
     self.select_mapbox_token()
+
     if not waypoints:
       self.nav_waypoints = ()
       super().calculate_route(destination)
       return
 
-    # upstream calculate_route with the waypoints added to the request
+    # Upstream calculate_route with the waypoints added to the request.
     assert self.last_position is not None
-    cloudlog.warning(f"Calculating route {self.last_position} -> {len(waypoints)} waypoint(s) -> {destination}")
+
+    cloudlog.warning(
+      f"Calculating route {self.last_position} -> "
+      f"{len(waypoints)} waypoint(s) -> {destination}"
+    )
+
     self.nav_destination = destination
     self.nav_waypoints = tuple(waypoints)
 
@@ -127,9 +157,19 @@ class RouteEngineSP(RouteEngine):
     if token is None:
       token = self.api.get_token()
 
-    coordinates = [self.last_position] + [(longitude, latitude) for longitude, latitude, _ in waypoints] + [destination]
-    # Indices of the coordinates that start or end a leg: the ego, every stop and the destination
-    leg_indices = [0] + [index + 1 for index, (_, _, via) in enumerate(waypoints) if not via] + [len(coordinates) - 1]
+    coordinates = (
+      [self.last_position]
+      + [(longitude, latitude) for longitude, latitude, _ in waypoints]
+      + [destination]
+    )
+
+    # Indices of the coordinates that start or end a leg:
+    # the ego, every stop, and the destination.
+    leg_indices = (
+      [0]
+      + [index + 1 for index, (_, _, via) in enumerate(waypoints) if not via]
+      + [len(coordinates) - 1]
+    )
 
     params = {
       'access_token': token,
@@ -141,22 +181,38 @@ class RouteEngineSP(RouteEngine):
       'language': lang,
       'waypoints': ';'.join(str(index) for index in leg_indices),
     }
+
     if self.last_bearing is not None:
-      # one entry per coordinate: the ego's bearing, then no constraint
-      params['bearings'] = f"{(self.last_bearing + 360) % 360:.0f},90" + ';' * (len(coordinates) - 1)
+      # One entry per coordinate: the ego's bearing, then no constraint.
+      params['bearings'] = (
+        f"{(self.last_bearing + 360) % 360:.0f},90"
+        + ';' * (len(coordinates) - 1)
+      )
 
     coords_str = ';'.join(f'{lon},{lat}' for lon, lat in coordinates)
     url = self.mapbox_host + '/directions/v5/mapbox/driving-traffic/' + coords_str
+
     try:
       resp = requests.get(url, params=params, timeout=10)
+
       if resp.status_code != 200:
-        cloudlog.event("API request failed", status_code=resp.status_code, text=resp.text, error=True)
+        cloudlog.event(
+          "API request failed",
+          status_code=resp.status_code,
+          text=resp.text,
+          error=True,
+        )
+
       resp.raise_for_status()
 
-      r = resp.json()
-      if len(r['routes']):
-        self.route = leg_steps(r['routes'][0]['legs'])
-        self.route_geometry = [np.array(step['geometry']['coordinates'], dtype=np.float64).reshape((-1, 2)) for step in self.route]
+      response = resp.json()
+
+      if response.get('routes'):
+        self.route = leg_steps(response['routes'][0]['legs'])
+        self.route_geometry = [
+          np.array(step['geometry']['coordinates'], dtype=np.float64).reshape((-1, 2))
+          for step in self.route
+        ]
         self.step_idx = 0
       else:
         cloudlog.warning("Got empty route response")
@@ -177,6 +233,7 @@ def main():
 
   rk = Ratekeeper(1.0)
   route_engine = RouteEngineSP(sm, pm)
+
   while True:
     route_engine.update()
     rk.keep_time()
@@ -184,3 +241,4 @@ def main():
 
 if __name__ == "__main__":
   main()
+
