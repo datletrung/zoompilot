@@ -13,7 +13,6 @@
 // has to be in this order
 #include <linux/v4l2-controls.h>
 #include <linux/videodev2.h>
-#include "system/loggerd/encoder/qcom_v4l2_controls.h"
 #define V4L2_QCOM_BUF_FLAG_CODECCONFIG 0x00020000
 #define V4L2_QCOM_BUF_FLAG_EOS 0x02000000
 
