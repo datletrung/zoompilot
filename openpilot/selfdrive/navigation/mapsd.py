@@ -1,16 +1,20 @@
+
 #!/usr/bin/env python3
+
 import time
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+
 from msgq.visionipc import VisionIpcServer
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
+
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.pmtiles import PMTiles
-from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer
+from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.route import RouteTracker
+from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
 
 RETRY_SECONDS = 10
 
@@ -19,63 +23,149 @@ class MapsD:
   def __init__(self):
     self.renderer = None
     self.tracker = None
-    self.route = np.empty((0, 2))
+
+    self.route = np.empty((0, 2), dtype=np.float64)
+
     self.prefetched = False
     self.retry_at = 0.0
 
   def update(self, sm) -> tuple[np.ndarray, int]:
     """
-    Render the latest route and GPS position.
+    Render the latest route and GPS position using local offline map data.
 
-    Returns a grayscale map image and its GPS timestamp.
-    Returns a black image with timestamp zero when no valid map
-    can be rendered.
+    Returns:
+      - Grayscale map image and GPS timestamp when rendering succeeds.
+      - Black image and timestamp zero when rendering is unavailable.
     """
-    # Update route when a new navRoute message arrives.
+
+    # ------------------------------------------------------------
+    # Update route
+    # ------------------------------------------------------------
+
     if sm.updated['navRoute']:
-      route = np.array([(c.longitude, c.latitude) for c in sm['navRoute'].coordinates], dtype=np.float64).reshape((-1, 2))
+      route = np.array(
+        [
+          (c.longitude, c.latitude)
+          for c in sm['navRoute'].coordinates
+        ],
+        dtype=np.float64,
+      ).reshape((-1, 2))
+
       if not np.array_equal(route, self.route):
         self.route = route
-        self.tracker = RouteTracker(route) if len(route) >= 2 else None
+
+        self.tracker = (
+          RouteTracker(route)
+          if len(route) >= 2
+          else None
+        )
+
+        # A new route needs a new tile prefetch.
+        self.prefetched = False
+
     now = time.monotonic()
+
     source = latest_gps_source(sm)
+
+    # ------------------------------------------------------------
+    # No valid route
+    # ------------------------------------------------------------
+
+    if self.tracker is None:
+      return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+
+    # ------------------------------------------------------------
+    # Retry cooldown
+    # ------------------------------------------------------------
+
+    if now < self.retry_at:
+      return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+
     try:
-      if self.tracker is not None and now >= self.retry_at:
-        # Initialize the offline renderer once.
-        if self.renderer is None:
-          self.renderer = MapRenderer(PMTiles(RemoteTiles()))
-        if not self.prefetched:
-          # TODO: fetch the tiles more intelligently on demand
-          # Every tile the route can show is fetched up front, so each render below is a cache hit.
-          self.renderer.prefetch(self.route)
-          self.prefetched = True
-        if source is not None:
-          gps = sm[source]
+      # ----------------------------------------------------------
+      # Initialize local renderer
+      # ----------------------------------------------------------
 
-          # Snap GPS position to the actual navigation route.
-          pose = self.tracker.snap(gps.longitude, gps.latitude)
+      if self.renderer is None:
+        cloudlog.info("mapsd: initializing local offline map renderer")
 
-          # Render local roads, route, and vehicle marker.
-          image, valid = self.renderer.render(*pose, self.route)
+        self.renderer = LocalMapRenderer()
 
-          if valid:
-            return image, sm.logMonoTime[source]
-    except Exception:  # a failed fetch, or a corrupt cached tile
-      cloudlog.exception('mapsd.render_failed')
-      self.close()  # a changed archive needs a fresh reader
+        cloudlog.info(
+          f"mapsd: local map directory: {self.renderer.map_root}"
+        )
+
+      # ----------------------------------------------------------
+      # Prefetch route area
+      # ----------------------------------------------------------
+
+      if not self.prefetched:
+        cloudlog.info("mapsd: prefetching offline map tiles")
+
+        self.renderer.prefetch(self.route)
+
+        self.prefetched = True
+
+        cloudlog.info("mapsd: offline map prefetch completed")
+
+      # ----------------------------------------------------------
+      # GPS position
+      # ----------------------------------------------------------
+
+      if source is None:
+        return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+
+      gps = sm[source]
+
+      # Snap GPS position to the navigation route.
+      pose = self.tracker.snap(
+        gps.longitude,
+        gps.latitude,
+      )
+
+      # ----------------------------------------------------------
+      # Render map
+      # ----------------------------------------------------------
+
+      image, valid = self.renderer.render(
+        *pose,
+        self.route,
+      )
+
+      if valid:
+        return image, sm.logMonoTime[source]
+
+      return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+
+    except Exception:
+      cloudlog.exception("mapsd.render_failed")
+
+      self.close()
+
       self.retry_at = now + RETRY_SECONDS
-    return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+
+      return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
 
   def close(self):
     if self.renderer is not None:
-      self.renderer.archive.close()
+      try:
+        self.renderer.close()
+      except Exception:
+        cloudlog.exception("mapsd.renderer_close_failed")
+
     self.renderer = None
     self.prefetched = False
 
 
 def main():
   rk = Ratekeeper(20.0)
-  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute'])
+
+  sm = messaging.SubMaster([
+    'gpsLocation',
+    'gpsLocationExternal',
+    'navRoute',
+  ])
+
   server = VisionIpcServer('mapsd')
 
   server.create_buffers_with_sizes(
@@ -84,17 +174,31 @@ def main():
     SIZE, SIZE, SIZE * SIZE,
     SIZE, SIZE * SIZE,
   )
+
   server.start_listener()
+
   mapsd = MapsD()
+
   try:
     while True:
       sm.update(0)
+
       image, timestamp = mapsd.update(sm)
-      server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame, timestamp, time.monotonic_ns())
+
+      server.send(
+        VisionStreamType.VISION_STREAM_MAP,
+        image.tobytes(),
+        rk.frame,
+        timestamp,
+        time.monotonic_ns(),
+      )
+
       rk.keep_time()
+
   finally:
     mapsd.close()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
   main()
+
