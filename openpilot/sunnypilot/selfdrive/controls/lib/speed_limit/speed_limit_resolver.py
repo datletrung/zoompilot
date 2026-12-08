@@ -22,6 +22,16 @@ SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
 
+# Match the four tiers exposed by the cruise settings UI.
+TIER_PARAMS = (
+  "SpeedLimitOffsetTier1",
+  "SpeedLimitOffsetTier2",
+  "SpeedLimitOffsetTier3",
+  "SpeedLimitOffsetTier4",
+)
+TIER_LIMITS_METRIC = (50, 60, 80)
+TIER_LIMITS_IMPERIAL = (31, 40, 50)
+
 
 class SpeedLimitResolver:
   limit_solutions: dict[custom.LongitudinalPlanSP.SpeedLimit.Source, float]
@@ -137,6 +147,8 @@ class SpeedLimitResolver:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
     elif self.offset_type == OffsetType.percentage:
       return float(self.offset_value * 0.01 * self.speed_limit)
+    elif self.offset_type == OffsetType.per_speed:
+      return self._get_per_speed_offset()
     else:
       raise NotImplementedError("Offset not supported")
 
