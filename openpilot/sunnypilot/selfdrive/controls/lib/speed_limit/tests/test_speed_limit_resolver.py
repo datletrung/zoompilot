@@ -14,7 +14,7 @@ from openpilot.cereal import custom
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE
 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, ALL_SOURCES
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType, Policy
 from openpilot.common.test import OpenpilotTestCase
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
@@ -83,6 +83,20 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
       if source in resolver.limit_solutions:
         assert resolver.limit_solutions[source] == 0.
         assert resolver.distance_solutions[source] == 0.
+
+  @parameterized.expand([
+    (True, 50, 0), (True, 51, 1), (True, 60, 1), (True, 61, 2), (True, 80, 2), (True, 81, 3),
+    (False, 31, 0), (False, 32, 1), (False, 40, 1), (False, 41, 2), (False, 50, 2), (False, 51, 3),
+  ], names=["is_metric", "limit", "tier"])
+  def test_per_speed_offset_uses_display_unit_tiers(self, resolver_class, is_metric, limit, tier):
+    resolver = resolver_class()
+    to_ms = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
+    resolver.is_metric = is_metric
+    resolver.offset_type = OffsetType.per_speed
+    resolver.speed_limit = limit * to_ms
+    resolver.tier_offsets = [5, 10, 15, 20]
+
+    self.assertAlmostEqual(resolver._get_speed_limit_offset(), resolver.tier_offsets[tier] * to_ms, places=6)
 
   @parametrized_policies
   def test_resolver(self, resolver_class, policy, sm_key, function_key, mocker):
