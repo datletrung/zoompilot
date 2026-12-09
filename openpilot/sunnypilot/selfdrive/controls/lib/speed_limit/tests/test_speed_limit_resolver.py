@@ -86,17 +86,19 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
 
   @parameterized.expand([
     (True, 50, 0), (True, 51, 1), (True, 60, 1), (True, 61, 2), (True, 80, 2), (True, 81, 3),
-    (False, 31, 0), (False, 32, 1), (False, 40, 1), (False, 41, 2), (False, 50, 2), (False, 51, 3),
-  ], names=["is_metric", "limit", "tier"])
-  def test_per_speed_offset_uses_display_unit_tiers(self, resolver_class, is_metric, limit, tier):
+    (False, 50, 0), (False, 51, 1), (False, 60, 1), (False, 61, 2), (False, 80, 2), (False, 81, 3),
+  ], names=["is_metric", "limit_kph", "tier"])
+  def test_per_speed_offset_uses_canonical_tiers_and_display_unit_offsets(
+    self, resolver_class, is_metric, limit_kph, tier,
+  ):
     resolver = resolver_class()
-    to_ms = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
+    offset_to_ms = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
     resolver.is_metric = is_metric
     resolver.offset_type = OffsetType.per_speed
-    resolver.speed_limit = limit * to_ms
+    resolver.speed_limit = limit_kph * CV.KPH_TO_MS
     resolver.tier_offsets = [5, 10, 15, 20]
 
-    self.assertAlmostEqual(resolver._get_speed_limit_offset(), resolver.tier_offsets[tier] * to_ms, places=6)
+    self.assertAlmostEqual(resolver._get_speed_limit_offset(), resolver.tier_offsets[tier] * offset_to_ms, places=6)
 
   @parametrized_policies
   def test_resolver(self, resolver_class, policy, sm_key, function_key, mocker):

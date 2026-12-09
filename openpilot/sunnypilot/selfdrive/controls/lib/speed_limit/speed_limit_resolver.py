@@ -15,23 +15,14 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.slowdown_profile import read_profile
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, MAP_LOOKAHEAD_MAX
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import (
+  Policy, OffsetType, SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH, SPEED_LIMIT_OFFSET_TIER_PARAMS,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import AutoSource, CarLimitHold, car_shows_limit, is_auto
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
-
-# Match the four tiers exposed by the cruise settings UI.
-TIER_PARAMS = (
-  "SpeedLimitOffsetTier1",
-  "SpeedLimitOffsetTier2",
-  "SpeedLimitOffsetTier3",
-  "SpeedLimitOffsetTier4",
-)
-TIER_LIMITS_METRIC = (50, 60, 80)
-TIER_LIMITS_IMPERIAL = (31, 40, 50)
-
 
 class SpeedLimitResolver:
   limit_solutions: dict[custom.LongitudinalPlanSP.SpeedLimit.Source, float]
@@ -113,29 +104,31 @@ class SpeedLimitResolver:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.policy = self.params.get("SpeedLimitPolicy", return_default=True)
       self.is_metric = self.params.get_bool("IsMetric")
-      self.offset_type = self.params.get("SpeedLimitOffsetType", return_default=True)
+      self.offset_type = get_sanitize_int_param(
+        "SpeedLimitOffsetType",
+        OffsetType.min().value,
+        OffsetType.max().value,
+        self.params
+      )
       self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
       self.tier_offsets = self._read_tier_offsets()
       self.lookahead_higher = self._read_map_lookahead()
       self.slowdown_distance, self.slowdown_decel = read_profile(self.params)
 
   def _read_tier_offsets(self) -> list[int]:
-    return [int(self.params.get(p, return_default=True)) for p in TIER_PARAMS]
+    return [int(self.params.get(p, return_default=True)) for p in SPEED_LIMIT_OFFSET_TIER_PARAMS]
 
   def _get_per_speed_offset(self) -> float:
     if self.speed_limit <= 0.:
       return 0.
 
-    # pick the tier in the driver's unit; round so e.g. 50 km/h (13.889 m/s) never lands in tier 2 from float error
-    if self.is_metric:
-      limit = round(self.speed_limit * CV.MS_TO_KPH)
-      bounds, to_ms = TIER_LIMITS_METRIC, CV.KPH_TO_MS
-    else:
-      limit = round(self.speed_limit * CV.MS_TO_MPH)
-      bounds, to_ms = TIER_LIMITS_IMPERIAL, CV.MPH_TO_MS
-
-    tier = next((i for i, upper in enumerate(bounds) if limit <= upper), len(bounds))
-    return float(self.tier_offsets[tier] * to_ms)
+    # Tier selection is canonical in km/h; only the offset amount follows the driver's unit.
+    # Rounding keeps exact posted limits (for example 50 km/h) out of the next tier.
+    limit_kph = round(self.speed_limit * CV.MS_TO_KPH)
+    tier = next((i for i, upper in enumerate(SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH) if limit_kph <= upper),
+                len(SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH))
+    offset_to_ms = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
+    return float(self.tier_offsets[tier] * offset_to_ms)
 
   def _read_map_lookahead(self) -> int:
     return max(0, min(MAP_LOOKAHEAD_MAX, self.params.get("SpeedLimitMapLookaheadHigher", return_default=True) or 0))
