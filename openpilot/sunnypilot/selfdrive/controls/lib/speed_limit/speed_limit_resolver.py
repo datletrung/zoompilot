@@ -118,13 +118,13 @@ class SpeedLimitResolver:
   def _read_tier_offsets(self) -> list[int]:
     return [int(self.params.get(p, return_default=True)) for p in SPEED_LIMIT_OFFSET_TIER_PARAMS]
 
-  def _get_per_speed_offset(self) -> float:
-    if self.speed_limit <= 0.:
+  def _get_per_speed_offset(self, speed_limit: float) -> float:
+    if speed_limit <= 0.:
       return 0.
 
     # Tier selection is canonical in km/h; only the offset amount follows the driver's unit.
     # Rounding keeps exact posted limits (for example 50 km/h) out of the next tier.
-    limit_kph = round(self.speed_limit * CV.MS_TO_KPH)
+    limit_kph = round(speed_limit * CV.MS_TO_KPH)
     tier = next((i for i, upper in enumerate(SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH) if limit_kph <= upper),
                 len(SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH))
     offset_to_ms = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
@@ -133,17 +133,32 @@ class SpeedLimitResolver:
   def _read_map_lookahead(self) -> int:
     return max(0, min(MAP_LOOKAHEAD_MAX, self.params.get("SpeedLimitMapLookaheadHigher", return_default=True) or 0))
 
-  def _get_speed_limit_offset(self) -> float:
+  def _get_speed_limit_offset_for(self, speed_limit: float) -> float:
     if self.offset_type == OffsetType.off:
-      return 0
+      return 0.
     elif self.offset_type == OffsetType.fixed:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
     elif self.offset_type == OffsetType.percentage:
-      return float(self.offset_value * 0.01 * self.speed_limit)
+      return float(self.offset_value * 0.01 * speed_limit)
     elif self.offset_type == OffsetType.per_speed:
-      return self._get_per_speed_offset()
+      return self._get_per_speed_offset(speed_limit)
     else:
       raise NotImplementedError("Offset not supported")
+
+  def _get_speed_limit_offset(self) -> float:
+    return self._get_speed_limit_offset_for(self.speed_limit)
+
+  def _get_lower_limit_lookahead_distance(self, next_speed_limit: float) -> float:
+    # Use the upcoming limit (including its configured offset) to calculate how far
+    # ahead we need to select it. The profile distance remains a minimum lookahead,
+    # while the kinematic distance grows with speed and the size of the speed drop.
+    target_speed = max(0., next_speed_limit + self._get_speed_limit_offset_for(next_speed_limit))
+    decel = abs(self.slowdown_decel)
+    if decel <= 0. or self.v_ego <= target_speed:
+      return self.slowdown_distance
+
+    braking_distance = (self.v_ego ** 2 - target_speed ** 2) / (2. * decel)
+    return max(self.slowdown_distance, braking_distance)
 
   def _reset_limit_sources(self, source: custom.LongitudinalPlanSP.SpeedLimit.Source) -> None:
     self.limit_solutions[source] = 0.
@@ -192,10 +207,11 @@ class SpeedLimitResolver:
         self._latched_lower_limit = next_speed_limit
 
     v_start = max(self.v_ego, speed_limit)
+    lower_limit_lookahead = self._get_lower_limit_lookahead_distance(next_speed_limit)
     if self._latched_lower_limit > 0.:
       self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
       self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
-    elif 0. < next_speed_limit < v_start and (speed_limit <= 0. or next_speed_limit < speed_limit) and distance_to_speed_limit_ahead <= self.slowdown_distance:
+    elif 0. < next_speed_limit < v_start and (speed_limit <= 0. or next_speed_limit < speed_limit) and distance_to_speed_limit_ahead <= lower_limit_lookahead:
       self._latched_lower_limit = next_speed_limit
       self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
       self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
