@@ -1159,6 +1159,33 @@
                   "max": 10,
                   "step": 1,
                   "unit": "seconds"
+                },
+                {
+                  "key": "SpeedLimitSlowdownProfile",
+                  "widget": "multiple_button",
+                  "title": "Speed Limit Slowdown",
+                  "description": "Choose how early to begin slowing for a lower map speed limit and the maximum deceleration. Gentle starts 150 m early (\u22120.8 m/s\u00b2), Normal 100 m early (\u22121.2 m/s\u00b2), and Sporty 50 m early (\u22121.8 m/s\u00b2).",
+                  "options": [
+                    {
+                      "value": 0,
+                      "label": "Gentle"
+                    },
+                    {
+                      "value": 1,
+                      "label": "Normal"
+                    },
+                    {
+                      "value": 2,
+                      "label": "Sporty"
+                    }
+                  ],
+                  "visibility": [
+                    {
+                      "type": "capability",
+                      "field": "has_speed_limit",
+                      "equals": true
+                    }
+                  ]
                 }
               ]
             }
