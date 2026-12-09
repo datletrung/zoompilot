@@ -292,13 +292,14 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SpeedLimitMode", {PERSISTENT | BACKUP, INT, "1"}},
     {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
     {"SpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "2"}},
+    {"SpeedLimitSlowdownProfile", {PERSISTENT | BACKUP, INT, "1"}},  // 0 Gentle, 1 Normal, 2 Sporty
     {"SpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "0"}},
 
-    // Per-speed offsets (stored in kph)
     {"SpeedLimitOffsetTier1", {PERSISTENT | BACKUP, INT, "5"}},  // < 50 kph
     {"SpeedLimitOffsetTier2", {PERSISTENT | BACKUP, INT, "10"}}, // 51 - 60 kph
     {"SpeedLimitOffsetTier3", {PERSISTENT | BACKUP, INT, "15"}}, // 61 - 80 kph
     {"SpeedLimitOffsetTier4", {PERSISTENT | BACKUP, INT, "20"}}, // > 80 kph
+    {"SpeedLimitMapLookaheadHigher", {PERSISTENT | BACKUP, INT, "0"}},
 
     // Smart Cruise Control
     {"MapTargetVelocities", {CLEAR_ON_ONROAD_TRANSITION, STRING}},

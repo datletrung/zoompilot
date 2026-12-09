@@ -1070,7 +1070,7 @@
                   "key": "SpeedLimitOffsetTier1",
                   "widget": "option",
                   "title": "Per Speed - 0\u201350 km/h (0\u201331 mph)",
-                  "description": "Applies when the speed limit is up to 50 km/h (30 mph).",
+                  "description": "Applies when the speed limit is 0 to 50 km/h (0 to 31 mph).",
                   "min": -30,
                   "max": 30,
                   "step": 1,
@@ -1090,8 +1090,8 @@
                 {
                   "key": "SpeedLimitOffsetTier2",
                   "widget": "option",
-                  "title": "Per Speed - 51\u201360 km/h (31\u201340 mph)",
-                  "description": "Applies when the speed limit is 51 to 60 km/h (31 to 40 mph).",
+                  "title": "Per Speed - 51\u201360 km/h (32\u201337 mph)",
+                  "description": "Applies when the speed limit is 51 to 60 km/h (32 to 37 mph).",
                   "min": -30,
                   "max": 30,
                   "step": 1,
@@ -1111,8 +1111,8 @@
                 {
                   "key": "SpeedLimitOffsetTier3",
                   "widget": "option",
-                  "title": "Per Speed - 61\u201380 km/h (41\u201350 mph)",
-                  "description": "Applies when the speed limit is 61 to 80 km/h (41 to 50 mph).",
+                  "title": "Per Speed - 61\u201380 km/h (38\u201350 mph)",
+                  "description": "Applies when the speed limit is 61 to 80 km/h (38 to 50 mph).",
                   "min": -30,
                   "max": 30,
                   "step": 1,
@@ -1147,6 +1147,43 @@
                       "key": "SpeedLimitOffsetType",
                       "op": ">",
                       "value": 2
+                    }
+                  ]
+                },
+                {
+                  "key": "SpeedLimitMapLookaheadHigher",
+                  "widget": "option",
+                  "title": "Adopt Higher Map Limits Early",
+                  "description": "Use a higher speed limit from the map this many seconds before it starts, at the current speed. 0 is off.",
+                  "min": 0,
+                  "max": 10,
+                  "step": 1,
+                  "unit": "seconds"
+                },
+                {
+                  "key": "SpeedLimitSlowdownProfile",
+                  "widget": "multiple_button",
+                  "title": "Speed Limit Slowdown",
+                  "description": "Choose how early to begin slowing for a lower map speed limit and the maximum deceleration.",
+                  "options": [
+                    {
+                      "value": 0,
+                      "label": "Gentle"
+                    },
+                    {
+                      "value": 1,
+                      "label": "Normal"
+                    },
+                    {
+                      "value": 2,
+                      "label": "Sporty"
+                    }
+                  ],
+                  "visibility": [
+                    {
+                      "type": "capability",
+                      "field": "has_speed_limit",
+                      "equals": true
                     }
                   ]
                 }

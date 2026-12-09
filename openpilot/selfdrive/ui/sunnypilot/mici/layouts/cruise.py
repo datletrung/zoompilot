@@ -19,7 +19,9 @@ from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import icbm_moves_speed_limits
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import (
+  OffsetType, Policy, SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH, SPEED_LIMIT_OFFSET_TIER_PARAMS,
+)
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import AUTO, car_shows_limit
 
 SL_MODE_LABELS = [tr("off"), tr("info"), tr("warn"), tr("assist")]
@@ -29,27 +31,23 @@ SL_MODE_WARN = 2
 SL_MODE_ASSIST = 3
 ACC_LONG_PRESS_MAP = {1: 1, 2: 5, 3: 10}
 
-# SpeedLimitOffsetType values (index into the offset type toggle)
-OFFSET_NONE = 0
-OFFSET_FIXED = 1
-OFFSET_PERCENT = 2
-OFFSET_PER_SPEED = 3
-
-# Per-speed tiers: a limit up to each threshold (km/h) uses that tier's offset, anything above the last uses the last tier.
-# Tier offsets (SpeedLimitOffsetTier1..4) are stored in km/h and shown in mph for imperial users.
-TIER_LIMITS_KPH = (50, 60, 80)
-TIER_PARAMS = ("SpeedLimitOffsetTier1", "SpeedLimitOffsetTier2", "SpeedLimitOffsetTier3", "SpeedLimitOffsetTier4")
+OFFSET_NONE = int(OffsetType.off)
+OFFSET_FIXED = int(OffsetType.fixed)
+OFFSET_PERCENT = int(OffsetType.percentage)
+OFFSET_PER_SPEED = int(OffsetType.per_speed)
+TIER_LIMITS_KPH = SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH
+TIER_PARAMS = SPEED_LIMIT_OFFSET_TIER_PARAMS
 
 
-def _mph(kph):
+def _mph(kph: int) -> int:
   return round(kph * CV.KPH_TO_MPH)
 
 
 def _offset_unit():
-  t = int(ui_state.params.get("SpeedLimitOffsetType", return_default=True))
-  if t == OFFSET_PERCENT:
+  offset_type = int(ui_state.params.get("SpeedLimitOffsetType", return_default=True) or OFFSET_NONE)
+  if offset_type == OFFSET_PERCENT:
     return "%"
-  if t in (OFFSET_FIXED, OFFSET_PER_SPEED):
+  if offset_type in (OFFSET_FIXED, OFFSET_PER_SPEED):
     return speed_unit()
   return ""
 
@@ -59,16 +57,19 @@ def _offset_label(value):
   return f"{value}{unit}" if unit else tr("none")
 
 
-def _tier_label(kph_value):
-  # tier offsets are stored in km/h
-  value = kph_value if ui_state.is_metric else _mph(kph_value)
+def _tier_label(value):
+  # Tier offsets are stored in the selected display unit.
   return f"{value}{speed_unit()}"
 
-def _tier_offset_label(tier, lo, hi):
+
+def _tier_picker_label(value):
+  # The picker renders the selected speed unit separately below the numeric value.
+  return str(value)
+
+
+def _tier_offset_label(lo, hi):
   if ui_state.is_metric:
-    unit = "km/h"
-    lower = lo
-    upper = hi
+    unit, lower, upper = "km/h", lo, hi
   else:
     unit = "mph"
     lower = _mph(lo) if lo is not None else None
@@ -77,21 +78,20 @@ def _tier_offset_label(tier, lo, hi):
   if lower is None:
     speed_range = f"0–{upper} {unit}"
   elif upper is None:
-    speed_range = f">{lower} {unit}"
+    speed_range = f"Over {lower} {unit}"
   else:
     speed_range = f"{lower + 1}–{upper} {unit}"
-
   return f"{speed_range} {tr('offset')}"
 
+
 def _tier_description(lo, hi):
-  """lo/hi are the tier's km/h bounds; lo=None means 'up to hi', hi=None means 'over lo'."""
   if lo is None:
-    rng = tr("Used when the speed limit is {} km/h ({} mph) or lower.").format(hi, _mph(hi))
-  elif hi is None:
-    rng = tr("Used when the speed limit is over {} km/h ({} mph).").format(lo, _mph(lo))
-  else:
-    rng = tr("Used when the speed limit is over {} up to {} km/h (over {} up to {} mph).").format(lo, hi, _mph(lo), _mph(hi))
-  return rng + "\n" + tr("Shown in km/h or mph to match your unit. Negative values go below the limit.")
+    return tr("Used when the speed limit is 0 to {} km/h (0 to {} mph).").format(hi, _mph(hi))
+  if hi is None:
+    return tr("Used when the speed limit is over {} km/h (over {} mph).").format(lo, _mph(lo))
+  return tr("Used when the speed limit is {} to {} km/h ({} to {} mph).").format(
+    lo + 1, hi, _mph(lo) + 1, _mph(hi)
+  )
 
 
 class CruiseLayoutMici(NavScroller):
@@ -156,35 +156,45 @@ class CruiseLayoutMici(NavScroller):
                                                            "Car or map uses only that one."))
     # cars that report no limit always use the map
     self._sl_source.set_visible(lambda: car_shows_limit(ui_state.CP, ui_state.CP_SP))
-    self._sl_offset_type = BigMultiParamToggleSP(tr("offset type"), "SpeedLimitOffsetType",
-                                                 [tr("none"), tr("fixed"), "%", tr("per speed")], off_index=0,
-                                                 description=tr("Adds an offset to the speed limit.\n" +
-                                                                "Fixed adds a set amount of speed. % adds a percentage of the limit.\n" +
-                                                                "Per speed sets a different amount for each speed limit range."))
-    self._sl_offset_value = BigParamOption(tr("offset value"), "SpeedLimitValueOffset",
-                                           min_value=-30, max_value=30, label_callback=_offset_label, picker_unit=_offset_unit,
-                                           description=tr("The amount added to the speed limit. Negative values go below it."))
-    # single offset value is replaced by the per-tier values when the type is per speed
-    self._sl_offset_value.set_visible(lambda: self._offset_type_value() != OFFSET_PER_SPEED)
+    self._sl_offset_type = BigMultiParamToggleSP(
+      tr("offset type"), "SpeedLimitOffsetType",
+      [tr("none"), tr("fixed"), "%", tr("per speed")], off_index=0,
+      description=tr("Adds an offset to the speed limit.\n" +
+                     "Fixed adds a set amount of speed. % adds a percentage of the limit.\n" +
+                     "Per speed sets a different amount for each speed limit range.")
+    )
+    self._sl_offset_value = BigParamOption(
+      tr("offset value"), "SpeedLimitValueOffset",
+      min_value=-30, max_value=30, label_callback=_offset_label, picker_unit=_offset_unit,
+      description=tr("The amount added to the speed limit. Negative values go below it.")
+    )
+    self._sl_offset_value.set_visible(lambda: self._offset_type_value() in (OFFSET_FIXED, OFFSET_PERCENT))
 
-    tier_bounds = [(None, TIER_LIMITS_KPH[0]),
-                   (TIER_LIMITS_KPH[0], TIER_LIMITS_KPH[1]),
-                   (TIER_LIMITS_KPH[1], TIER_LIMITS_KPH[2]),
-                   (TIER_LIMITS_KPH[2], None)]
+    tier_bounds = [
+      (None, TIER_LIMITS_KPH[0]),
+      (TIER_LIMITS_KPH[0], TIER_LIMITS_KPH[1]),
+      (TIER_LIMITS_KPH[1], TIER_LIMITS_KPH[2]),
+      (TIER_LIMITS_KPH[2], None),
+    ]
     self._sl_tier_options = []
-    for i, (param, (lo, hi)) in enumerate(zip(TIER_PARAMS, tier_bounds, strict=True), start=1):
-      option = BigParamOption(_tier_offset_label(i, lo, hi), param,
-                              min_value=-30, max_value=30, label_callback=_tier_label, picker_unit=speed_unit,
-                              description=_tier_description(lo, hi))
+    for (lo, hi), param in zip(tier_bounds, TIER_PARAMS, strict=True):
+      option = BigParamOption(
+        _tier_offset_label(lo, hi), param,
+        min_value=-30, max_value=30,
+        label_callback=_tier_label, picker_label_callback=_tier_picker_label,
+        picker_unit=speed_unit, description=_tier_description(lo, hi),
+      )
       option.set_visible(lambda: self._offset_type_value() == OFFSET_PER_SPEED)
       self._sl_tier_options.append(option)
 
-    self._sl_view = self._speed_limit_btn.link_sub_panel([self._sl_mode, self._sl_source, self._sl_offset_type,
-                                                          self._sl_offset_value, *self._sl_tier_options])
+    self._sl_view = self._speed_limit_btn.link_sub_panel([
+      self._sl_mode, self._sl_source, self._sl_offset_type,
+      self._sl_offset_value, *self._sl_tier_options,
+    ])
 
   @staticmethod
   def _offset_type_value() -> int:
-    return int(ui_state.params.get("SpeedLimitOffsetType", return_default=True) or 0)
+    return int(ui_state.params.get("SpeedLimitOffsetType", return_default=True) or OFFSET_NONE)
 
   def show_event(self):
     super().show_event()
@@ -284,4 +294,3 @@ class CruiseLayoutMici(NavScroller):
     self._sl_offset_value.set_enabled(sl_on and offset_type in (OFFSET_FIXED, OFFSET_PERCENT))
     for option in self._sl_tier_options:
       option.set_enabled(sl_on and offset_type == OFFSET_PER_SPEED)
-

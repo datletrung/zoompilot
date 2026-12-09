@@ -8,6 +8,17 @@ See the LICENSE.md file in the root directory for more details.
 from openpilot.sunnypilot import IntEnumBase
 
 
+# Inclusive upper bounds for the four per-speed offset tiers. Keep these canonical in
+# km/h so a posted speed limit selects the same tier regardless of the driver's UI unit.
+SPEED_LIMIT_OFFSET_TIER_LIMITS_KPH = (50, 60, 80)
+SPEED_LIMIT_OFFSET_TIER_PARAMS = (
+  "SpeedLimitOffsetTier1",
+  "SpeedLimitOffsetTier2",
+  "SpeedLimitOffsetTier3",
+  "SpeedLimitOffsetTier4",
+)
+
+
 class Policy(IntEnumBase):
   car_state_only = 0
   map_data_only = 1

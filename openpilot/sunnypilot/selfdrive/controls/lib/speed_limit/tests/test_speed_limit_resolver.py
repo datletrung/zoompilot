@@ -7,13 +7,14 @@ See the LICENSE.md file in the root directory for more details.
 import random
 import time
 
+from openpilot.common.constants import CV
 from openpilot.common.parameterized import parameterized
 
 from openpilot.cereal import custom
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE
 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, ALL_SOURCES
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType, Policy
 from openpilot.common.test import OpenpilotTestCase
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
@@ -45,16 +46,13 @@ def setup_sm_mock(mocker):
     'speedLimitAheadValid': 0.,
     'speedLimitAheadDistance': 0.,
   }, mocker)
-  gps_data = create_mock({
-    'unixTimestampMillis': time.monotonic() * 1e3,
-  }, mocker)
   sm_mock = mocker.MagicMock()
   sm_mock.__getitem__.side_effect = lambda key: {
     'carState': car_state,
     'liveMapDataSP': live_map_data,
     'carStateSP': car_state_sp,
-    'gpsLocation': gps_data,
   }[key]
+  sm_mock.recv_time = {'gpsLocation': time.monotonic(), 'liveMapDataSP': time.monotonic()}
   return sm_mock
 
 
@@ -85,6 +83,22 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
       if source in resolver.limit_solutions:
         assert resolver.limit_solutions[source] == 0.
         assert resolver.distance_solutions[source] == 0.
+
+  @parameterized.expand([
+    (True, 50, 0), (True, 51, 1), (True, 60, 1), (True, 61, 2), (True, 80, 2), (True, 81, 3),
+    (False, 50, 0), (False, 51, 1), (False, 60, 1), (False, 61, 2), (False, 80, 2), (False, 81, 3),
+  ], names=["is_metric", "limit_kph", "tier"])
+  def test_per_speed_offset_uses_canonical_tiers_and_display_unit_offsets(
+    self, resolver_class, is_metric, limit_kph, tier,
+  ):
+    resolver = resolver_class()
+    offset_to_ms = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
+    resolver.is_metric = is_metric
+    resolver.offset_type = OffsetType.per_speed
+    resolver.speed_limit = limit_kph * CV.KPH_TO_MS
+    resolver.tier_offsets = [5, 10, 15, 20]
+
+    self.assertAlmostEqual(resolver._get_speed_limit_offset(), resolver.tier_offsets[tier] * offset_to_ms, places=6)
 
   @parametrized_policies
   def test_resolver(self, resolver_class, policy, sm_key, function_key, mocker):
@@ -128,8 +142,35 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
   def test_old_map_data_ignored(self, resolver_class, policy, mocker):
     resolver = resolver_class()
     resolver.policy = policy
-    sm_mock = mocker.MagicMock()
-    sm_mock['gpsLocation'].unixTimestampMillis = (time.monotonic() - 2 * LIMIT_MAX_MAP_DATA_AGE) * 1e3
+    sm_mock = setup_sm_mock(mocker)
+    sm_mock.recv_time['gpsLocation'] = time.monotonic() - 2 * LIMIT_MAX_MAP_DATA_AGE
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
+
+  @parameterized.expand([
+    (80., 300., 0., 80., 0.),  # beyond the calculated braking distance: still the current limit
+    (80., 130., 0., 50., 130.),  # 80 -> 50 km/h needs about 125 m at the Normal profile decel
+    (80., 120., 0., 80., 0.),  # just inside that calculated braking distance: do not activate yet
+    (100., 250., 0., 50., 250.),  # higher current speed requires a longer lookahead
+    (100., 200., 0., 80., 0.),  # fixed profile distance alone must not activate too late
+    (80., 50., 0., 50., 50.),  # within the lookahead: lower limit ahead, with its distance
+    (80., 50., 1., 50., 50. - 80 * CV.KPH_TO_MS),  # less the distance driven since the map data was received
+    (45., 50., 0., 50., 50.),  # already slower than the limit ahead: profile minimum lookahead still applies
+    (45., 300., 0., 80., 0.),  # beyond the profile minimum lookahead
+  ], names=["v_kph", "ahead_distance", "map_data_age", "limit_kph", "distance"])
+  def test_map_data_lower_limit_ahead(self, resolver_class, v_kph, ahead_distance, map_data_age, limit_kph, distance, mocker):
+    resolver = resolver_class()
+    resolver.policy = Policy.map_data_only
+    sm_mock = setup_sm_mock(mocker)
+    live_map_data = sm_mock['liveMapDataSP']
+    live_map_data.speedLimit = 80 * CV.KPH_TO_MS
+    live_map_data.speedLimitAhead = 50 * CV.KPH_TO_MS
+    live_map_data.speedLimitAheadValid = True
+    live_map_data.speedLimitAheadDistance = ahead_distance
+    sm_mock.recv_time['liveMapDataSP'] = time.monotonic() - map_data_age
+
+    resolver.update(v_kph * CV.KPH_TO_MS, sm_mock)
+    assert resolver.source == SpeedLimitSource.map
+    self.assertAlmostEqual(resolver.speed_limit, limit_kph * CV.KPH_TO_MS, places=5)
+    self.assertAlmostEqual(resolver.distance, distance, delta=0.1)
