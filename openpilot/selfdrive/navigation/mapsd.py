@@ -14,7 +14,6 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.route import RouteTracker
-from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
 
 RETRY_SECONDS = 10
 
@@ -88,6 +87,11 @@ class MapsD:
 
       if self.renderer is None:
         cloudlog.info("mapsd: initializing local offline map renderer")
+
+        # Import the optional offline-rendering stack only when a route is
+        # available. mapsd must still start and publish empty frames on cars
+        # without the local map dependencies or offline map archive.
+        from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
 
         self.renderer = LocalMapRenderer()
 
