@@ -149,11 +149,15 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
 
   @parameterized.expand([
-    (80., 300., 0., 80., 0.),  # beyond the braking distance: still the current limit
-    (80., 50., 0., 50., 50.),  # within it: the lower limit ahead, with its distance
+    (80., 300., 0., 80., 0.),  # beyond the calculated braking distance: still the current limit
+    (80., 130., 0., 50., 130.),  # 80 -> 50 km/h needs about 125 m at the Normal profile decel
+    (80., 120., 0., 80., 0.),  # just inside that calculated braking distance: do not activate yet
+    (100., 250., 0., 50., 250.),  # higher current speed requires a longer lookahead
+    (100., 200., 0., 80., 0.),  # fixed profile distance alone must not activate too late
+    (80., 50., 0., 50., 50.),  # within the lookahead: lower limit ahead, with its distance
     (80., 50., 1., 50., 50. - 80 * CV.KPH_TO_MS),  # less the distance driven since the map data was received
-    (45., 50., 0., 50., 50.),  # already slower than the limit ahead: it holds
-    (45., 300., 0., 80., 0.),  # but not before the braking distance from the current limit
+    (45., 50., 0., 50., 50.),  # already slower than the limit ahead: profile minimum lookahead still applies
+    (45., 300., 0., 80., 0.),  # beyond the profile minimum lookahead
   ], names=["v_kph", "ahead_distance", "map_data_age", "limit_kph", "distance"])
   def test_map_data_lower_limit_ahead(self, resolver_class, v_kph, ahead_distance, map_data_age, limit_kph, distance, mocker):
     resolver = resolver_class()
