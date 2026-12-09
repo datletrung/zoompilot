@@ -39,7 +39,7 @@ class SpeedLimitResolver:
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
     self.frame = -1
-    self.slowdown_distance, _ = read_profile(self.params)
+    self.slowdown_distance, self.slowdown_decel = read_profile(self.params)
     self._latched_lower_limit = 0.
 
     self._car_reports = car_shows_limit(CP, CP_SP)
