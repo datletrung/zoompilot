@@ -2,11 +2,13 @@
 
 Features:
 - Forward-facing perspective projection with speed-adaptive camera pitch.
-- Camera-frustum coverage (2.5 km ahead plus a forward safety margin).
+- Speed-adaptive camera-frustum coverage with a forward safety margin.
 - No road-name or reference labels.
 - LRU-cached decoded map tiles.
-- Precomputed Web Mercator road geometry.
+- Precomputed Web Mercator road geometry with cached distance-based simplification.
 - Vectorized spatial filtering before projection.
+- Vectorized segment clipping against the camera viewport.
+- Batched OpenCV polyline drawing.
 - Estimated road hierarchy with perspective-scaled road widths.
 - Duplicate-way suppression across overlapping offline tiles.
 - Dark road casings and contrasting road interiors.
@@ -14,9 +16,8 @@ Features:
 - GPS-age compensation using GpsLocationData.unixTimestampMillis.
 - Per-stage render timing and rolling frame-budget diagnostics.
 
-The current SunnyLink Offline schema contains road ways only. Water,
-buildings, parks, land-use polygons, and explicit OSM highway classification
-require additional source data.
+The renderer uses only fields already present in the installed SunnyLink
+offline map data. Road hierarchy affects visual weight, never road eligibility.
 
 GPS timestamps are Unix epoch milliseconds. They are compared with time.time()
 (not logMonoTime, which is monotonic nanoseconds). A newly received GPS fix is
@@ -46,20 +47,21 @@ EARTH_CIRCUMFERENCE = 40075016.68557849
 # Perspective camera configuration
 # -----------------------------------------------------------------------------
 
-MAX_FORWARD_METERS = 2500.0
+MIN_FORWARD_METERS = 500.0
+MAX_FORWARD_METERS = 3000.0
 FORWARD_EDGE_CUSHION_METERS = 250.0
 MAX_REAR_METERS = 250.0
 SCREEN_CUSHION_PIXELS = 28.0
 QUERY_CUSHION_METERS = 100.0
 
 # Camera pitch: 90 degrees = straight down; 0 degrees = horizontal.
-CAMERA_PITCH_LOW_SPEED_DEGREES = 72.0
-CAMERA_PITCH_HIGH_SPEED_DEGREES = 15.0
+CAMERA_PITCH_LOW_SPEED_DEGREES = 82.0
+CAMERA_PITCH_HIGH_SPEED_DEGREES = 45.0
 CAMERA_TRANSITION_SPEED_MPS = 20.0
 CAMERA_PITCH_SMOOTHING_SECONDS = 1.5
 
-CAMERA_HEIGHT_METERS = 80.0
-HORIZON_Y_RATIO = 0.12
+CAMERA_HEIGHT_METERS = 1000.0
+HORIZON_Y_RATIO = 0.05
 
 # GPS position prediction and filtering.
 GPS_NEW_FIX_THRESHOLD_METERS = 0.15
@@ -83,7 +85,7 @@ MIN_ROAD_WIDTH_SCALE = 0.30
 MAX_ROAD_WIDTH_SCALE = 1.65
 MAX_ROAD_DISTANCE = 100.0
 
-TILE_CACHE_SIZE = 32
+TILE_CACHE_SIZE = 16
 
 BACKGROUND = 14
 CASING_COLOR = 255
@@ -130,7 +132,17 @@ def _screen_y_to_forward(screen_y, camera):
   return forward if math.isfinite(forward) else math.inf
 
 
-def _make_camera(pitch_degrees):
+def _forward_coverage_m(speed_mps):
+  """Linearly interpolate forward coverage based on vehicle speed."""
+
+  speed_ratio = min(
+    1.0,
+    max(0.0, float(speed_mps or 0.0) / CAMERA_TRANSITION_SPEED_MPS),
+  )
+
+  return MIN_FORWARD_METERS + speed_ratio * (MAX_FORWARD_METERS - MIN_FORWARD_METERS)
+
+def _make_camera(pitch_degrees, max_forward_m=MAX_FORWARD_METERS):
   """Build camera constants and its exact ground-plane viewport footprint."""
 
   pitch = math.radians(float(pitch_degrees))
@@ -162,9 +174,9 @@ def _make_camera(pitch_degrees):
   near_y = max(-MAX_REAR_METERS, near_y)
 
   if not math.isfinite(far_y):
-    far_y = MAX_FORWARD_METERS + FORWARD_EDGE_CUSHION_METERS
+    far_y = max_forward_m + FORWARD_EDGE_CUSHION_METERS
   else:
-    far_y = min(MAX_FORWARD_METERS + FORWARD_EDGE_CUSHION_METERS, far_y)
+    far_y = min(max_forward_m + FORWARD_EDGE_CUSHION_METERS, far_y)
 
   camera_plane_y = -CAMERA_HEIGHT_METERS * math.tan(pitch)
   near_y = max(near_y, camera_plane_y + 1.0)
@@ -200,7 +212,11 @@ def _make_camera(pitch_degrees):
 
 
 def _road_metadata(way):
-  """Return estimated road class, drawing width, and display priority."""
+  """Estimate road hierarchy from fields present in existing offline tiles.
+
+  Keep every road eligible for rendering. Speed and lane count affect visual
+  hierarchy only; they are never used to discard a way.
+  """
 
   speed = max(
     float(way.maxSpeed),
@@ -234,43 +250,30 @@ def _mercator(points):
   return np.column_stack((x, y))
 
 
-def _clip_segment_to_view(x0, y0, x1, y1, polygon):
-  """Clip a segment to the camera's padded ground-plane viewport polygon."""
+def _simplify_mercator(points, tolerance_m, latitude):
+  """Simplify tile geometry once at load time, preserving endpoints."""
 
-  dx = x1 - x0
-  dy = y1 - y0
-  t0, t1 = 0.0, 1.0
-
-  for i in range(len(polygon)):
-    ax, ay = polygon[i]
-    bx, by = polygon[(i + 1) % len(polygon)]
-    edge_x = bx - ax
-    edge_y = by - ay
-    c0 = edge_x * (y0 - ay) - edge_y * (x0 - ax)
-    cd = edge_x * dy - edge_y * dx
-
-    if abs(cd) < 1e-12:
-      if c0 < 0.0:
-        return None
-      continue
-
-    t = -c0 / cd
-    if cd > 0.0:
-      t0 = max(t0, t)
-    else:
-      t1 = min(t1, t)
-
-    if t0 > t1:
-      return None
-
-  return (
-    x0 + t0 * dx, y0 + t0 * dy,
-    x0 + t1 * dx, y0 + t1 * dy,
-  )
+  if len(points) <= 2:
+    return points
+  cos_lat = max(0.05, abs(math.cos(math.radians(float(latitude)))))
+  epsilon = float(tolerance_m) / (EARTH_CIRCUMFERENCE * cos_lat)
+  contour = np.asarray(points, dtype=np.float32).reshape((-1, 1, 2))
+  simplified = cv2.approxPolyDP(contour, epsilon, False).reshape((-1, 2))
+  if len(simplified) < 2:
+    return points
+  return simplified.astype(np.float64, copy=False)
 
 
 def _project(points, origin, cos_latitude, bearing, camera, return_depth=False):
-  """Project road geometry onto a forward-facing perspective screen."""
+  """Project road geometry onto a forward-facing perspective screen.
+
+  Segment clipping is vectorized across the entire way. The viewport is a
+  convex polygon, so each segment can be clipped by applying the polygon's
+  half-plane inequalities to arrays of segment start/end coordinates.
+
+  NaN separators are retained between clipped segments. This prevents
+  unrelated visible portions of a road from being connected by a false line.
+  """
 
   if len(points) < 2:
     empty = np.empty((0, 2), dtype=np.float64)
@@ -278,8 +281,11 @@ def _project(points, origin, cos_latitude, bearing, camera, return_depth=False):
       return empty, np.empty((0,), dtype=np.float64)
     return empty
 
+  # Convert the geometry from normalized Mercator coordinates into local
+  # east/north metres, then rotate into vehicle-relative right/forward axes.
   delta = points - origin
   delta[:, 0] = (delta[:, 0] + 0.5) % 1.0 - 0.5
+
   metres_per_world = EARTH_CIRCUMFERENCE * max(cos_latitude, 0.01)
   east = delta[:, 0] * metres_per_world
   north = -delta[:, 1] * metres_per_world
@@ -287,52 +293,163 @@ def _project(points, origin, cos_latitude, bearing, camera, return_depth=False):
   angle = math.radians(float(bearing))
   sin_bearing = math.sin(angle)
   cos_bearing = math.cos(angle)
+
   forward = east * sin_bearing + north * cos_bearing
   right = east * cos_bearing - north * sin_bearing
 
-  output_points = []
-  output_depths = []
+  # Each row represents one original line segment.
+  x0 = right[:-1]
+  y0 = forward[:-1]
+  dx = right[1:] - x0
+  dy = forward[1:] - y0
 
-  def to_screen(right_m, forward_m):
-    depth = forward_m * camera["cos"] + camera["height"] * camera["sin"]
-    if not math.isfinite(depth) or depth <= 1.0:
-      return None, depth
-    x = camera["ego_x"] + camera["focal"] * right_m / depth
-    y = camera["horizon_y"] + camera["focal"] * (
-      camera["height"] * camera["cos"] - forward_m * camera["sin"]
-    ) / depth
-    return np.asarray((x, y), dtype=np.float64), depth
+  segment_count = len(x0)
+  polygon = camera["view_polygon"]
 
-  nan_point = np.asarray((np.nan, np.nan), dtype=np.float64)
-  for i in range(len(points) - 1):
-    clipped = _clip_segment_to_view(
-      float(right[i]), float(forward[i]),
-      float(right[i + 1]), float(forward[i + 1]),
-      camera["view_polygon"],
+  # Parametric clipping:
+  #
+  #   P(t) = P0 + t * (P1 - P0)
+  #
+  # For a counter-clockwise convex polygon, every point inside must satisfy:
+  #
+  #   cross(edge, P(t) - edge_start) >= 0
+  #
+  # This produces a lower and upper bound for t. Intersecting those bounds
+  # across the four viewport edges gives the clipped segment.
+  t_min = np.zeros(segment_count, dtype=np.float64)
+  t_max = np.ones(segment_count, dtype=np.float64)
+  segment_valid = np.ones(segment_count, dtype=bool)
+
+  for i in range(len(polygon)):
+    ax, ay = polygon[i]
+    bx, by = polygon[(i + 1) % len(polygon)]
+
+    edge_x = bx - ax
+    edge_y = by - ay
+
+    c0 = edge_x * (y0 - ay) - edge_y * (x0 - ax)
+    cd = edge_x * dy - edge_y * dx
+
+    parallel = np.abs(cd) < 1e-12
+
+    # A parallel segment outside this half-plane cannot intersect the view.
+    segment_valid &= ~(parallel & (c0 < -1e-10))
+
+    non_parallel = ~parallel
+    if not np.any(non_parallel):
+      continue
+
+    t = np.zeros(segment_count, dtype=np.float64)
+    t[non_parallel] = -c0[non_parallel] / cd[non_parallel]
+
+    moving_inside = non_parallel & (cd > 0.0)
+    moving_outside = non_parallel & (cd < 0.0)
+
+    t_min[moving_inside] = np.maximum(
+      t_min[moving_inside],
+      t[moving_inside],
     )
-    if clipped is None:
-      continue
+    t_max[moving_outside] = np.minimum(
+      t_max[moving_outside],
+      t[moving_outside],
+    )
 
-    x0, y0, x1, y1 = clipped
-    p0, d0 = to_screen(x0, y0)
-    p1, d1 = to_screen(x1, y1)
-    if p0 is None or p1 is None:
-      continue
+    segment_valid &= t_min <= t_max + 1e-12
 
-    if output_points:
-      output_points.append(nan_point.copy())
-      output_depths.append(np.nan)
-    output_points.extend((p0, p1))
-    output_depths.extend((d0, d1))
+  segment_valid &= (
+    (t_max >= 0.0)
+    & (t_min <= 1.0)
+    & np.isfinite(t_min)
+    & np.isfinite(t_max)
+  )
 
-  if not output_points:
+  valid_indices = np.flatnonzero(segment_valid)
+  if len(valid_indices) == 0:
     empty = np.empty((0, 2), dtype=np.float64)
     if return_depth:
       return empty, np.empty((0,), dtype=np.float64)
     return empty
 
-  pixels = np.asarray(output_points, dtype=np.float64)
-  depths = np.asarray(output_depths, dtype=np.float64)
+  # Clamp the final interval to the original segment.
+  clipped_t0 = np.maximum(0.0, t_min[valid_indices])
+  clipped_t1 = np.minimum(1.0, t_max[valid_indices])
+
+  clipped_x0 = x0[valid_indices] + clipped_t0 * dx[valid_indices]
+  clipped_y0 = y0[valid_indices] + clipped_t0 * dy[valid_indices]
+  clipped_x1 = x0[valid_indices] + clipped_t1 * dx[valid_indices]
+  clipped_y1 = y0[valid_indices] + clipped_t1 * dy[valid_indices]
+
+  # Project both clipped endpoints in one vectorized operation.
+  clipped_right = np.column_stack((clipped_x0, clipped_x1)).reshape(-1)
+  clipped_forward = np.column_stack((clipped_y0, clipped_y1)).reshape(-1)
+
+  depth = (
+    clipped_forward * camera["cos"]
+    + camera["height"] * camera["sin"]
+  )
+
+  valid_depth = np.isfinite(depth) & (depth > 1.0)
+  if not np.all(valid_depth):
+    valid_segments = valid_depth.reshape(-1, 2).all(axis=1)
+    if not np.any(valid_segments):
+      empty = np.empty((0, 2), dtype=np.float64)
+      if return_depth:
+        return empty, np.empty((0,), dtype=np.float64)
+      return empty
+
+    clipped_right = np.column_stack((
+      clipped_right.reshape(-1, 2)[valid_segments, 0],
+      clipped_right.reshape(-1, 2)[valid_segments, 1],
+    )).reshape(-1)
+    clipped_forward = np.column_stack((
+      clipped_forward.reshape(-1, 2)[valid_segments, 0],
+      clipped_forward.reshape(-1, 2)[valid_segments, 1],
+    )).reshape(-1)
+    depth = depth.reshape(-1, 2)[valid_segments].reshape(-1)
+
+  screen_x = (
+    camera["ego_x"]
+    + camera["focal"] * clipped_right / depth
+  )
+  screen_y = (
+    camera["horizon_y"]
+    + camera["focal"] * (
+      camera["height"] * camera["cos"]
+      - clipped_forward * camera["sin"]
+    ) / depth
+  )
+
+  projected_endpoints = np.column_stack((screen_x, screen_y))
+  valid_projection = np.isfinite(projected_endpoints).all(axis=1)
+
+  # A segment with either endpoint invalid is discarded as a whole.
+  valid_segments = valid_projection.reshape(-1, 2).all(axis=1)
+  if not np.any(valid_segments):
+    empty = np.empty((0, 2), dtype=np.float64)
+    if return_depth:
+      return empty, np.empty((0,), dtype=np.float64)
+    return empty
+
+  projected_endpoints = projected_endpoints.reshape(-1, 2, 2)[valid_segments]
+  projected_depths = depth.reshape(-1, 2)[valid_segments]
+
+  # Interleave segments with NaN separators. The resulting layout is:
+  #
+  #   endpoint0, endpoint1, NaN, endpoint0, endpoint1, NaN, ...
+  #
+  # The final separator is omitted.
+  count = len(projected_endpoints)
+  output_count = count * 3 - 1
+
+  pixels = np.full((output_count, 2), np.nan, dtype=np.float64)
+  depths = np.full(output_count, np.nan, dtype=np.float64)
+
+  output_indices = np.arange(count) * 3
+  pixels[output_indices] = projected_endpoints[:, 0]
+  pixels[output_indices + 1] = projected_endpoints[:, 1]
+  depths[output_indices] = projected_depths[:, 0]
+  depths[output_indices + 1] = projected_depths[:, 1]
+
   if return_depth:
     return pixels, depths
   return pixels
@@ -350,7 +467,7 @@ def _perspective_width(base_width, depth, camera):
 
 
 def _draw_polyline(image, points, color, width):
-  """Draw finite contiguous portions of a projected polyline."""
+  """Draw finite contiguous portions of a projected polyline in one call."""
 
   if len(points) < 2:
     return
@@ -360,22 +477,32 @@ def _draw_polyline(image, points, color, width):
   if len(indices) < 2:
     return
 
+  # Split at NaN separators. Only runs containing at least two points can
+  # form a line. Keep the arrays separate so OpenCV does not connect runs.
   split_positions = np.flatnonzero(np.diff(indices) > 1) + 1
   runs = np.split(indices, split_positions)
+  runs = [run for run in runs if len(run) >= 2]
+
+  if not runs:
+    return
+
   line_width = max(1, int(round(width)))
 
-  for run in runs:
-    if len(run) < 2:
-      continue
-    run_points = np.rint(points[run]).astype(np.int32)
-    cv2.polylines(
-      image,
-      [run_points],
-      False,
-      int(color),
-      line_width,
-      cv2.LINE_AA,
-    )
+  # OpenCV accepts a list of contours in one polylines call. This avoids
+  # making one Python-to-OpenCV call for every disconnected segment.
+  contours = [
+    np.rint(points[run]).astype(np.int32)
+    for run in runs
+  ]
+
+  cv2.polylines(
+    image,
+    contours,
+    False,
+    int(color),
+    line_width,
+    cv2.LINE_AA,
+  )
 
 
 def _geo_to_local(longitude, latitude, anchor_longitude, anchor_latitude):
@@ -516,7 +643,10 @@ class LocalMapRenderer:
         if not np.isfinite(mercator_points).all():
           continue
 
-        road_class, width, priority = _road_metadata(way)
+        metadata = _road_metadata(way)
+        if metadata is None:
+          continue
+        road_class, width, priority = metadata
         quantized = np.rint(
           mercator_points * EARTH_CIRCUMFERENCE
         ).astype(np.int64)
@@ -524,8 +654,16 @@ class LocalMapRenderer:
         reverse_key = quantized[::-1].tobytes()
         geometry_key = min(forward_key, reverse_key)
 
+        latitude = float(np.mean(coordinates[:, 1]))
+        # Build simplified variants once, while decoding the tile. The full
+        # geometry remains available for nearby roads and route intersections.
+        lod_medium = _simplify_mercator(mercator_points, 1.5, latitude)
+        lod_far = _simplify_mercator(mercator_points, 4.0, latitude)
+
         records.append((
           mercator_points,
+          lod_medium,
+          lod_far,
           mercator_points.min(axis=0),
           mercator_points.max(axis=0),
           road_class,
@@ -537,12 +675,14 @@ class LocalMapRenderer:
       if records:
         tile = {
           "points": [record[0] for record in records],
-          "min": np.asarray([record[1] for record in records], dtype=np.float64),
-          "max": np.asarray([record[2] for record in records], dtype=np.float64),
-          "class": np.asarray([record[3] for record in records], dtype=np.uint8),
-          "width": np.asarray([record[4] for record in records], dtype=np.float32),
-          "priority": np.asarray([record[5] for record in records], dtype=np.uint8),
-          "geometry_key": [record[6] for record in records],
+          "points_medium": [record[1] for record in records],
+          "points_far": [record[2] for record in records],
+          "min": np.asarray([record[3] for record in records], dtype=np.float64),
+          "max": np.asarray([record[4] for record in records], dtype=np.float64),
+          "class": np.asarray([record[5] for record in records], dtype=np.uint8),
+          "width": np.asarray([record[6] for record in records], dtype=np.float32),
+          "priority": np.asarray([record[7] for record in records], dtype=np.uint8),
+          "geometry_key": [record[8] for record in records],
         }
       else:
         tile = None
@@ -586,7 +726,10 @@ class LocalMapRenderer:
       return
 
     longitude, latitude = route[0]
-    camera = _make_camera(CAMERA_PITCH_HIGH_SPEED_DEGREES)
+    camera = _make_camera(
+      CAMERA_PITCH_HIGH_SPEED_DEGREES,
+      _forward_coverage_m(speed_mps),
+    )
     for south, west in self._visible_tile_indices(
       longitude, latitude, bearing, camera
     ):
@@ -631,11 +774,24 @@ class LocalMapRenderer:
       )
 
       for index in np.flatnonzero(mask):
-        points = tile["points"][index]
         geometry_key = tile["geometry_key"][index]
         if geometry_key in seen_geometries:
           continue
         seen_geometries.add(geometry_key)
+
+        # Choose a cached geometry level using approximate ground distance.
+        # This changes only vertex density; it never removes a road.
+        center = (tile["min"][index] + tile["max"][index]) * 0.5
+        dx = (center[0] - origin[0]) * meters_per_world
+        dy = (center[1] - origin[1]) * meters_per_world
+        distance_m = math.hypot(dx, dy)
+        if distance_m >= 800.0:
+          points = tile["points_far"][index]
+        elif distance_m >= 250.0:
+          points = tile["points_medium"][index]
+        else:
+          points = tile["points"][index]
+
         visible.append((
           points,
           int(tile["class"][index]),
@@ -1024,7 +1180,7 @@ class LocalMapRenderer:
         predicted_latitude = float(snapped_pose[1])
         render_bearing = float(snapped_pose[2])
 
-    camera = _make_camera(pitch_degrees)
+    camera = _make_camera(pitch_degrees, _forward_coverage_m(current_speed))
     image = np.full((SIZE, SIZE), BACKGROUND, dtype=np.uint8)
 
     stage_start = time.perf_counter()
