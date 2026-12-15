@@ -305,12 +305,9 @@
               "description": "Enable this to enforce sunnypilot to steer with Torque lateral control.",
               "visibility": [
                 {
-                  "type": "not",
-                  "condition": {
-                    "type": "capability",
-                    "field": "steer_control_type",
-                    "equals": "angle"
-                  }
+                  "type": "capability",
+                  "field": "torque_allowed",
+                  "equals": true
                 }
               ],
               "enablement": [
@@ -348,12 +345,9 @@
                   "description": "Looks ahead at planned steering to reduce sudden corrections, so the wheel moves more smoothly through turns. Works with Self-Tune and custom tuning. Thanks to @twilsonco for the implementation.",
                   "visibility": [
                     {
-                      "type": "not",
-                      "condition": {
-                        "type": "capability",
-                        "field": "steer_control_type",
-                        "equals": "angle"
-                      }
+                      "type": "capability",
+                      "field": "torque_allowed",
+                      "equals": true
                     }
                   ],
                   "enablement": [
@@ -701,6 +695,39 @@
               "enablement": [
                 {
                   "type": "not_engaged"
+                }
+              ]
+            },
+            {
+              "key": "MazdaRadarMode",
+              "widget": "multiple_button",
+              "title": "Radar Method",
+              "description": "Radar Disabled: the default, tested method. Vision only. Radar Active: keeps the radar on for leads. Beta, less tested. Changes only while the car is off.",
+              "options": [
+                {
+                  "value": 0,
+                  "label": "Radar Disabled (default)"
+                },
+                {
+                  "value": 1,
+                  "label": "Radar Active (BETA)"
+                }
+              ],
+              "visibility": [
+                {
+                  "type": "capability",
+                  "field": "mazda_race_offered",
+                  "equals": true
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "offroad_only"
+                },
+                {
+                  "type": "param",
+                  "key": "AlphaLongitudinalEnabled",
+                  "equals": true
                 }
               ]
             },
@@ -2309,11 +2336,6 @@
               "enablement": [
                 {
                   "type": "not_engaged"
-                },
-                {
-                  "type": "capability",
-                  "field": "torque_allowed",
-                  "equals": true
                 }
               ]
             },
@@ -2523,12 +2545,9 @@
               "description": "Use a neural network for lateral control instead of the default torque controller.",
               "visibility": [
                 {
-                  "type": "not",
-                  "condition": {
-                    "type": "capability",
-                    "field": "steer_control_type",
-                    "equals": "angle"
-                  }
+                  "type": "capability",
+                  "field": "torque_allowed",
+                  "equals": true
                 }
               ],
               "enablement": [
