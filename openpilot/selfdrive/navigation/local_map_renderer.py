@@ -1,36 +1,3 @@
-"""Perspective offline navigation renderer for SunnyLink Cap'n Proto map data.
-
-Fast CPU path:
-- Roads are rasterized into three top-down LOD layers in local metres
-  (2 / 4 / 8 m per pixel) by a background thread. The render thread never
-  decodes tiles or draws individual roads.
-- Every frame, the screen is filled in three horizontal bands (near/mid/far),
-  one per LOD layer, with cv2.warpPerspective. A flat ground plane seen by a
-  pinhole camera is exactly one 3x3 homography, so the warp is the same
-  projection as projecting every road segment, at a cost that does not depend
-  on the number of roads.
-- Only the route is projected and drawn as a vector polyline.
-- A layer is rebuilt in the background when the vehicle drifts away from that
-  layer's center and swapped in atomically.
-
-Kept from the previous renderer:
-- Speed-adaptive camera pitch (high-speed pitch is 35 degrees) and smooth
-  Google-Maps-style zoom (closer when slow, wider when fast).
-- GPS-age compensation using GpsLocationData.unixTimestampMillis, smoothing,
-  prediction and optional route snapping.
-- Duplicate-way suppression across overlapping offline tiles.
-- Road hierarchy estimated from speed/lanes; hierarchy affects visual weight and
-  LOD only, never eligibility on the near layer.
-- Grayscale output; the route uses value 128 so navigation.py recolors it.
-- Per-stage timing and rolling frame-budget diagnostics.
-
-GPS timestamps are Unix epoch milliseconds. They are compared with time.time()
-(not logMonoTime, which is monotonic nanoseconds). A newly received GPS fix is
-predicted forward by its measured age exactly once. The renderer then advances
-that predicted state between render frames. Route snapping is performed after
-prediction when a route_tracker is supplied.
-"""
-
 import logging
 import math
 import os
@@ -59,16 +26,16 @@ EGO = (SIZE // 2, int(round(SIZE * 0.75)))
 # so moving EGO does not change the forward/lateral aspect of the map.
 EGO_REFERENCE_Y = int(round(SIZE * 290.0 / 512.0))
 
-MAX_FORWARD_METERS = 3000.0
+MAX_FORWARD_METERS = 1000.0
 FORWARD_EDGE_CUSHION_METERS = 0.0
 MAX_REAR_METERS = 0.0
-MAX_SIDE_METERS = 1000.0
+MAX_SIDE_METERS = 500.0
 SCREEN_CUSHION_PIXELS = 28.0
 
 # Camera pitch: 90 degrees = straight down; 0 degrees = horizontal.
 CAMERA_PITCH_LOW_SPEED_DEGREES = 72.0
-CAMERA_PITCH_HIGH_SPEED_DEGREES = 35.0
-CAMERA_TRANSITION_SPEED_MPS = 20.0
+CAMERA_PITCH_HIGH_SPEED_DEGREES = 55.0
+CAMERA_TRANSITION_SPEED_MPS = 17.0
 CAMERA_PITCH_SMOOTHING_SECONDS = 1.2
 
 # Google-Maps-style zoom: slower = closer. Zoom scales ground distances about the
@@ -80,7 +47,7 @@ CAMERA_PITCH_SMOOTHING_SECONDS = 1.2
 ZOOM_SLOW_FACTOR = 2.2
 ZOOM_SLOW_SPEED_MPS = 2.0
 ZOOM_FAST_SPEED_MPS = 17.0
-ZOOM_IN_SMOOTHING_SECONDS = 2.5
+ZOOM_IN_SMOOTHING_SECONDS = 2.0
 ZOOM_OUT_SMOOTHING_SECONDS = 1.7
 # The fine (1 m/px) layer is used for the nearest band while zoomed in.
 ZOOM_FINE_LAYER_ON = 1.45
@@ -88,14 +55,17 @@ ZOOM_FINE_LAYER_OFF = 1.25
 
 # Route-aware camera anticipation. The renderer derives bends from the supplied
 # route geometry; no route-planner maneuver metadata is required.
-TURN_ANTICIPATION_DISTANCE_M = 500.0
+# As soon as a bend is within TURN_ANTICIPATION_DISTANCE_M the camera snaps
+# toward the turn view (fast IN smoothing) and relaxes back slowly (OUT).
+TURN_ANTICIPATION_DISTANCE_M = 100.0
 TURN_MIN_ANGLE_DEGREES = 22.0
 TURN_MAX_ANGLE_DEGREES = 155.0
 TURN_ANTICIPATION_PITCH_DEGREES = CAMERA_PITCH_LOW_SPEED_DEGREES
 TURN_ANTICIPATION_ZOOM = ZOOM_SLOW_FACTOR
-TURN_ANTICIPATION_SMOOTHING_SECONDS = 0.8
+TURN_ANTICIPATION_IN_SMOOTHING_SECONDS = 0.15   # smaller = snappier
+TURN_ANTICIPATION_OUT_SMOOTHING_SECONDS = 0.8
 
-CAMERA_HEIGHT_METERS = 3000.0
+CAMERA_HEIGHT_METERS = 800.0
 HORIZON_Y_RATIO = 0.08
 
 # GPS position prediction and filtering.
@@ -142,6 +112,10 @@ ROUTE_WIDTH = 6
 # -----------------------------------------------------------------------------
 FILL_WIDTH_M = {0: 6.0, 1: 8.0, 2: 12.0, 3: 16.0}
 CASING_EXTRA_M = 4.0
+# Global multiplier on road fill + casing width. Zoom scales roads along with
+# everything else, so when zoomed in the roads look too fat; lower this to thin
+# them. Applied equally to every layer so there are no width steps at band seams.
+ROAD_WIDTH_SCALE = 0.3
 LAYER_SPECS = (
   dict(res=1.0, half=700.0, recenter=200.0, classes=(0, 1, 2, 3), lod="full"),   # fine (zoomed in)
   dict(res=2.0, half=1500.0, recenter=400.0, classes=(0, 1, 2, 3), lod="full"),
@@ -863,12 +837,12 @@ class LocalMapRenderer:
     fill_px = {
       road_class: max(
         1,
-        int(round(FILL_WIDTH_M[road_class] / res)),
+        int(round(FILL_WIDTH_M[road_class] * ROAD_WIDTH_SCALE / res)),
       )
       for road_class in spec["classes"]
     }
 
-    casing_px = int(round(CASING_EXTRA_M / res))
+    casing_px = int(round(CASING_EXTRA_M * ROAD_WIDTH_SCALE / res))
     image = np.full((size, size), BACKGROUND, dtype=np.uint8)
 
     seen = set()
@@ -1487,10 +1461,7 @@ class LocalMapRenderer:
       )
       self._zoom = math.exp(log_zoom)
 
-    if self._use_fine_layer:
-      self._use_fine_layer = self._zoom >= ZOOM_FINE_LAYER_OFF
-    else:
-      self._use_fine_layer = self._zoom >= ZOOM_FINE_LAYER_ON
+    # Fine-layer selection happens in render() from the final (turn-adjusted) zoom.
 
     return (
       predicted_longitude,
@@ -1502,8 +1473,10 @@ class LocalMapRenderer:
 
   def _apply_turn_anticipation(self, route, longitude, latitude, bearing,
                                base_pitch, base_zoom):
-    """Blend the camera toward a closer, more top-down view for an upcoming bend.
+    """Snap the camera toward a closer, more top-down view for an upcoming bend.
 
+    As soon as a bend is within TURN_ANTICIPATION_DISTANCE_M the target is full
+    anticipation, reached quickly (IN smoothing) and released slowly (OUT).
     The bend must remain inside the actual camera footprint. If the full
     anticipation target would hide it, a short binary search finds the largest
     safe blend. This only changes the rendered camera; the speed-based camera
@@ -1520,8 +1493,8 @@ class LocalMapRenderer:
       distance_m, turn_right, turn_forward, angle_degrees = turn
       self._distance_to_turn = distance_m
       self._turn_angle_degrees = angle_degrees
-      t = min(1.0, max(0.0, 1.0 - distance_m / TURN_ANTICIPATION_DISTANCE_M))
-      target_factor = t * t * (3.0 - 2.0 * t)
+      # _find_upcoming_turn only returns bends within the anticipation distance.
+      target_factor = 1.0
 
       def visible(factor):
         pitch = base_pitch + (
@@ -1549,9 +1522,12 @@ class LocalMapRenderer:
       else max(0.0, now - self._last_turn_anticipation_update)
     )
     self._last_turn_anticipation_update = now
-    alpha = 1.0 - math.exp(
-      -dt / max(0.01, TURN_ANTICIPATION_SMOOTHING_SECONDS)
+    tau = (
+      TURN_ANTICIPATION_IN_SMOOTHING_SECONDS
+      if target_factor > self._turn_anticipation
+      else TURN_ANTICIPATION_OUT_SMOOTHING_SECONDS
     )
+    alpha = 1.0 - math.exp(-dt / max(0.01, tau))
     self._turn_anticipation += alpha * (
       target_factor - self._turn_anticipation
     )
@@ -1669,6 +1645,14 @@ class LocalMapRenderer:
       pitch_degrees,
       zoom,
     )
+
+    # Choose the fine (1 m/px) layer from the final zoom, including turn zoom,
+    # with hysteresis so it does not flicker.
+    if self._use_fine_layer:
+      self._use_fine_layer = zoom >= ZOOM_FINE_LAYER_OFF
+    else:
+      self._use_fine_layer = zoom >= ZOOM_FINE_LAYER_ON
+
     camera = _camera_cached(int(round(pitch_degrees * 10)))
     origin = _mercator(
       np.asarray([[predicted_longitude, predicted_latitude]], dtype=np.float64)
