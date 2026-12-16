@@ -77,18 +77,18 @@ class TestFill:
     cs_sp = car_state_sp()
     fill_angle_eps(cs_sp.zoompilot.angleEps, SimpleNamespace(lkas_arming=True), SimpleNamespace())
     a = cs_sp.zoompilot.angleEps
-    assert (a.cause, a.feedbackCause, a.epsReason, a.authorityLimited, a.faultSelfClearing, a.seeds) == ("none", "none", 0, False, False, 0)
+    assert (a.cause, a.feedbackCause, a.epsReason, a.atLimit, a.faultSelfClearing, a.seeds) == ("none", "none", 0, False, False, 0)
 
   def test_from_the_mazda_carstate(self):
     angle = angle_module()
     fb = SimpleNamespace(cause=angle.Cause.SPEED_UNKNOWN, reason=int(angle.Reason.NO_REQUEST))
-    car_state = SimpleNamespace(angle_eps=True, angle_fb=fb, angle_auth_clipped=True)
+    car_state = SimpleNamespace(angle_eps=True, angle_fb=fb, angle_at_limit=True)
     controller = SimpleNamespace(angle_sender=SimpleNamespace(cause=angle.Cause.SPEED_MISMATCH))
     cs_sp = car_state_sp()
     fill_angle_eps(cs_sp.zoompilot.angleEps, car_state, controller)
     a = cs_sp.zoompilot.angleEps
     assert a.cause == "speedMismatch" and a.feedbackCause == "speedUnknown"
-    assert a.epsReason == angle.Reason.NO_REQUEST and a.authorityLimited
+    assert a.epsReason == angle.Reason.NO_REQUEST and a.atLimit
     assert not a.faultSelfClearing and a.seeds == 0
 
   def test_self_clearing_and_seeds(self):
@@ -193,6 +193,14 @@ class TestStateFaultAndCallGap:
   def test_call_gap_is_logged_only(self):
     steps = [("none", "none", 10), ("callGap", "callGap", 3), ("noTelemetry", "noTelemetry", 50)] * 5
     assert not any(drive(mazda_events(), car_state_sp(), steps))
+
+
+class TestAtLimitTelemetryOnly:
+  def test_at_limit_raises_no_event(self):
+    # AT_LIMIT is logged only; steerSaturated (the measured angle) is the one steering-limit alert
+    car_events, cs_sp = mazda_events(), car_state_sp()
+    cs_sp.zoompilot.angleEps.atLimit = True
+    assert not any(drive(car_events, cs_sp, [("none", "none", 10)]))
 
 
 class TestPermanentCauses:

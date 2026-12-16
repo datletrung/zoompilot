@@ -230,7 +230,7 @@ class TestUpdate:
     o = S.offers(self.held(pl[0][1]), st, pl, hardware=False)
     assert not o["update"] and not o["restore"] and not o["flash"]
     assert view.status({"state": "done", "action": "restore_stock", "identity": self.held(pl[0][1]), "offers": o}) == \
-      ("Kept old firmware", "a block refused its erase")
+      ("Kept old firmware", "A block refused its erase.")
 
   def test_the_newest_build_is_the_install_target(self, stock, m1, m1b):
     pl = two_releases(stock, m1, m1b)
@@ -265,12 +265,13 @@ class TestReleases:
     assert {p["result_sha256"] for _, p in shipped if not p["test_only"]} <= listed, "a car patch is not in releases.json"
 
   def test_a_release_and_its_patch_share_a_name(self):
-    # the name is what the flasher shows and what the onroad alert asks for (selfdrived events_zp EPS_UPDATE_TEXT: "V4")
+    # the name is what the flasher shows and what the onroad alert asks for (selfdrived events_zp EPS_UPDATE_TEXT: "V5.1")
     patches = {p["result_sha256"]: p["name"] for _, p in S.load_patches(S.PATCH_DIRS[:1])}
     releases = S.load_releases()
     assert all(r["name"] == patches[r["result_sha256"]] for r in releases)
     assert len({r["name"] for r in releases}) == len(releases)
-    assert {(r["build"], r["name"]) for r in releases} >= {(0x0A, "angle 0A target"), (0x0C, "angle 0C r8q"), (0x10, "V3"), (0x11, "V4")}
+    assert {(r["build"], r["name"]) for r in releases} >= {(0x0A, "angle 0A target"), (0x0C, "angle 0C r8q"), (0x10, "V3"), (0x11, "V4"), (0x12, "V5"),
+                                                           (0x13, "V5.1")}
 
   def test_release_entry(self, stock, m1):
     e = P.release_entry(P.make(stock, m1, "car.bin", for_car=True, build=0x0A, cal_id=0xF272))
@@ -292,19 +293,19 @@ class TestGates:
     ({"panda": {**OK_PANDA, "safety": 0}}, "flash safety mode"),
     ({"panda": {**OK_PANDA, "param": 0}}, "flash safety mode"),
     ({"volts": []}, "no battery voltage"),
-    ({"volts": [13600, 11490, 13600]}, "battery 11.49 V, need 11.5 V"),
+    ({"volts": [13600, 11290, 13600]}, "battery 11.29 V, need 11.3 V"),
   ])
   def test_each_gate(self, kw, text):
     g = gates(**kw)
     assert len(g) == 1 and text in g[0], g
 
   def test_erase_floor_is_the_owner_decision(self):
-    # 11.5 V (2026-12-07): a rested battery may try an erase with the engine off; below the floor never
-    assert S.VOLTAGE_ERASE_MV == 11500 and S.CHARGER_MV == 12500
-    rested = [12120, 11990, 12300]
+    # 11.3 V (2026-12-15): a rested battery may try an erase with the engine off; below the floor never
+    assert S.VOLTAGE_ERASE_MV == 11300 and S.CHARGER_MV == 12500
+    rested = [12120, 11490, 12300]          # the owner's car at its accepted 10 02 read 11.49 V
     assert gates(volts=rested, engine=False, engine_need="off") == []
-    assert gates(volts=[11600, 11490], engine=False, engine_need="off") == \
-      ["battery 11.49 V, need 11.5 V (charger on)"]
+    assert gates(volts=[11600, 11290], engine=False, engine_need="off") == \
+      ["battery 11.29 V, need 11.3 V (charger on)"]
 
   def test_erase_needs_the_engine_off(self):
     assert gates(engine=False, engine_need="off") == []
@@ -312,7 +313,7 @@ class TestGates:
     assert gates(engine=None, engine_need="off") == ["no engine signal yet"]
     # ignition off says ignition, not engine
     assert gates(engine=None, engine_need="off", panda={**OK_PANDA, "ignition": False}) == ["ignition off"]
-    assert gates(engine=False, engine_need="off", volts=[11300]) == ["battery 11.30 V, need 11.5 V (charger on)"]
+    assert gates(engine=False, engine_need="off", volts=[11200]) == ["battery 11.20 V, need 11.3 V (charger on)"]
 
   def test_backup_needs_the_engine_or_a_charger(self):
     b = {"min_mv": S.VOLTAGE_BACKUP_MV, "engine_need": "on_or_charger"}
@@ -475,13 +476,13 @@ class TestView:
   """One status card, one primary action per state; a steps card while something runs or after it stopped."""
 
   def test_before_the_first_read(self):
-    assert view.status(None) == ("EPS firmware", "starting")
+    assert view.status(None) == ("EPS firmware", "Wait: reading the EPS.")
     assert names(view.buttons(None)) == []
 
   def test_stock_without_backup_offers_back_up_only(self):
     st = {"identity": APP_STOCK, **GATES_OK, "offers": {"backup": True, "flash": False}}
     assert view.buttons(st) == [("backup", True)]
-    assert view.status(st) == ("Stock firmware", "takes about 35 min")
+    assert view.status(st) == ("Stock firmware", "Start the engine, then back up. About 17 min.")
 
   def test_stock_with_backup_offers_install_only(self):
     st = {"identity": APP_STOCK, **GATES_OK, "backup": {"ts": "t"}, "offers": {"backup": True, "flash": True}}
@@ -492,23 +493,22 @@ class TestView:
   def test_an_unmet_gate_is_the_subtitle_and_greys_without_a_hint(self):
     st = {"identity": APP_STOCK, "gates_erase": ENGINE_OFF, "gates_backup": [], "backup": {"ts": "t"},
           "offers": {"backup": True, "flash": True}}
-    assert view.status(st) == ("Stock firmware", "charger on")
+    assert view.status(st) == ("Stock firmware", "Battery 11.4 V, needs 11.5 V. Charge the battery.")
     assert view.buttons(st) == [("install", False)]
-    st["battery_v"] = 12.12
-    assert view.status(st) == ("Stock firmware", "12.1 V, charger on")
-    st["gates_erase"] = ["onroad: going offroad", "ignition off", ENGINE_OFF[0]]
-    assert view.status(st) == ("Stock firmware", "going offroad, ignition on")
+    st["gates_erase"] = ["onroad: going offroad", "ignition off"]
+    assert view.status(st) == ("Stock firmware", "Wait: going offroad. Press START twice, no brake, for ignition on.")
 
   def test_engine_wording(self):
     base = {"identity": APP_STOCK, "gates_backup": [], "backup": {"ts": "t"}, "offers": {"backup": True, "flash": True}}
     running = ["engine running: switch the engine off"]
-    assert view.status({**base, "gates_erase": running, "battery_v": 13.6}) == ("Stock firmware", "engine off, charger on")
-    assert view.status({**base, "gates_erase": ["no engine signal yet"]}) == ("Stock firmware", "wait")
+    assert view.status({**base, "gates_erase": running, "battery_v": 13.6}) == \
+      ("Stock firmware", "Switch the engine off.")
+    assert view.status({**base, "gates_erase": ["no engine signal yet"]}) == ("Stock firmware", "Wait: reading the engine.")
     nob = {**base, "backup": None, "offers": {"backup": True, "flash": False}, "gates_erase": running, "battery_v": 11.8}
     assert view.status({**nob, "gates_backup": ["engine off: start the engine (or a charger)"]}) == \
-      ("Stock firmware", "11.8 V, start engine")
+      ("Stock firmware", "Start the engine, or charge the battery.")
     assert view.status({**nob, "gates_backup": ["battery 11.80 V, need 12.0 V (engine running or a charger)"]}) == \
-      ("Stock firmware", "11.8 V, start engine")
+      ("Stock firmware", "Battery 11.8 V, needs 12.0 V. Start the engine, or charge the battery.")
     assert view.buttons({**nob, "gates_backup": ["engine off: start the engine (or a charger)"]}) == [("backup", False)]
 
   def test_backup_shows_minutes_left_then_the_install_needs(self):
@@ -518,9 +518,9 @@ class TestView:
     done = {"identity": APP_STOCK, "state": "done", "action": "backup", "gates_backup": [], "backup": {"ts": "t"},
             "offers": {"backup": True, "flash": True}, "battery_v": 13.7,
             "gates_erase": ["engine running: switch the engine off"]}
-    assert view.status(done) == ("Backed up", "engine off, charger on")
-    assert view.status({**done, "battery_v": 12.1, "gates_erase": ENGINE_OFF}) == ("Backed up", "12.1 V, charger on")
-    assert view.status({**done, "gates_erase": []}) == ("Backed up", "copy backup off device")
+    assert view.status(done) == ("Backed up", "Switch the engine off.")
+    assert view.status({**done, "gates_erase": ENGINE_OFF}) == ("Backed up", "Battery 11.4 V, needs 11.5 V. Charge the battery.")
+    assert view.status({**done, "gates_erase": []}) == ("Backed up", "Copy the backup off the comma.")
 
   def test_angle_firmware_offers_restore(self):
     st = {"identity": {**APP_M1, "verified": True, "build": 0x0A}, **GATES_OK, "offers": {"restore": True}}
@@ -530,13 +530,13 @@ class TestView:
   def test_unknown_firmware_offers_nothing_destructive(self):
     for i in ({**APP_M1, "verified": False}, {**APP_STOCK, "f188": "KSD5-3210X-B-00"}):
       st = {"identity": i, **GATES_OK, "offers": {"backup": True, "flash": True, "restore": True}}
-      assert view.status(st) == ("Unknown firmware", "not supported")
+      assert view.status(st) == ("Unknown firmware", "Not a release this comma knows.")
       assert view.buttons(st) == []
 
   def test_unfinished_offers_finish_then_restore(self):
     st = {"identity": BOOT, **GATES_OK, "journal": {"direction": "flash", "phase": "erased"},
           "offers": {"restore": True, "resume": True}}
-    assert view.status(st) == ("Flash unfinished", "no steering assist")
+    assert view.status(st) == ("Flash unfinished", "No steering assist until it is finished.")
     assert view.buttons(st) == [("finish", True), ("restore_stock", True)]
     # before any read, an interrupted journal is the same state
     assert view.buttons({**st, "identity": None, "interrupted": True}) == [("finish", True), ("restore_stock", True)]
@@ -548,8 +548,8 @@ class TestView:
 
   def test_progress_is_one_number(self):
     assert view.status({"busy": True, "action": "backup", "pct": 62}) == ("Backing up", "62%")
-    assert view.status({"busy": True, "action": "install", "pct": 62}) == ("Installing", "62%, don't turn off")
-    assert view.status({"busy": True, "action": "restore_stock", "pct": 5}) == ("Restoring", "5%, don't turn off")
+    assert view.status({"busy": True, "action": "install", "pct": 62}) == ("Installing", "62%. Keep the ignition on.")
+    assert view.status({"busy": True, "action": "restore_stock", "pct": 5}) == ("Restoring", "5%. Keep the ignition on.")
 
   def test_stop_only_where_it_changes_nothing(self):
     assert names(view.buttons({"busy": True, "action": "backup"})) == ["stop"]
@@ -559,14 +559,14 @@ class TestView:
     assert names(view.buttons({"busy": True, "action": "identify"})) == []
 
   def test_results(self):
-    assert view.status({"state": "done", "action": "backup"}) == ("Backed up", "copy backup off device")
-    assert view.status({"state": "done", "action": "install"}) == ("Installed", "restart the car")
-    assert view.status({"state": "done", "action": "restore_stock"}) == ("Restored", "restart the car")
-    assert view.status({"state": "failed", "action": "install"}) == ("Stopped", "nothing changed")
+    assert view.status({"state": "done", "action": "backup"}) == ("Backed up", "Copy the backup off the comma.")
+    assert view.status({"state": "done", "action": "install"}) == ("Installed", "Ignition off and on to clear the dash.")
+    assert view.status({"state": "done", "action": "restore_stock"}) == ("Restored", "Ignition off and on to clear the dash.")
+    assert view.status({"state": "failed", "action": "install"}) == ("Stopped", "Nothing changed. Try again.")
     assert view.status({"state": "fatal", "action": "install", "journal": {"direction": "flash"}}) == \
-      ("Stopped", "power-cycle, then finish install")
+      ("Stopped", "Ignition off and on, then finish install.")
     assert view.status({"state": "fatal", "action": "install", "journal": {"direction": "flash", "lock_refusal": "later"}}) == \
-      ("Stopped", "power-cycle, then restore stock")
+      ("Stopped", "Ignition off and on, then restore stock.")
 
   def test_steps_window_follows_the_current_step(self):
     seq = [{"k": k, "label": l, "state": s, "pct": p} for k, l, s, p in
@@ -586,11 +586,21 @@ class TestView:
     assert labels[8:14] == ["Write 1/3", "Verify 1/3", "Write 2/3", "Verify 2/3", "Write 3/3", "Verify 3/3"]
     assert labels[14:] == ["Check whole flash", "Restart EPS", "Check new firmware"]
     assert S.flash_steps("restore")[-1][1] == "Check stock firmware"
-    assert [label for _, label in S.BACKUP_STEPS] == ["Code copy 1", "Code copy 2", "Compare", "Data copy", "Check stock"]
+    assert [label for _, label in S.BACKUP_STEPS] == ["Read firmware", "Check firmware", "Read settings", "Check stock"]
 
-  def test_log_page_has_no_hex(self):
-    assert view.log_path_short("/data/eps_flash/JM3X/logs/20261207-101500_install.log") == \
-      "eps_flash/logs/20261207-101500_install.log"
+  def test_the_log_page_leads_with_how_it_ended(self):
+    started = time.mktime((2026, 12, 7, 10, 15, 0, 0, 0, -1))
+    done = [{"label": "Erase 1/2", "state": "done"}, {"label": "Write 1/2", "state": "done"}]
+    st = {"op": "update", "op_started": started, "steps": done, "action": "identify", "state": "done"}
+    assert view.log_title(st) == "update log" and view.log_title({}) == "last log"
+    assert view.log_title({"op": "restore_stock"}) == "restore log"
+    assert view.log_card(st) == view.Card("updated", "update, Dec 7, 10:15", None, "All 2 steps ok.")
+    failed = {**st, "steps": [done[0], {"label": "Write 1/2", "state": "fail"}]}
+    assert view.log_card(failed) == view.Card("stopped", "update, Dec 7, 10:15", None, "Failed at: Write 1/2.", "warn")
+    cut = {**st, "steps": [done[0], {"label": "Write 1/2", "state": "todo"}]}
+    assert view.log_card(cut).title == "stopped"
+    for c in (view.log_card(x) for x in (st, failed, cut, {"op": "restore_stock"})):
+      assert len(c.title) <= view.CARD_HEADER_MAX and len(c.detail) <= 2 * view.CARD_DETAIL_MAX, c
 
   def test_every_text_fits_one_line(self):
     states = [{}, {"state": "fatal", "action": "install"}, {"state": "failed", "action": "backup"},
@@ -598,9 +608,8 @@ class TestView:
               {"identity": APP_STOCK, "gates_backup": ["no panda", "ignition off", "onroad: x", "controls running: y"]}]
     for st in states:
       title, line = view.status(st)
-      # the owner's "power-cycle, then finish install" is the one subtitle allowed to wrap to a second line
-      n = 2 * view.LINE_MAX if line.startswith("power-cycle") else view.LINE_MAX
-      assert len(title) <= view.LINE_MAX and len(line) <= n and "\n" not in line
+      # a gate is a sentence that wraps (the mici test measures it); a title is one line
+      assert len(title) <= view.LINE_MAX and len(line) <= view.TEXT_BUDGET and "\n" not in line
     for a, t in view.TITLES.items():
       assert len(t) <= view.LINE_MAX, a
     for t in view.SLIDER.values():
@@ -754,7 +763,7 @@ class TestDaemon:
     wait(d)
     assert d.result == {"ok": False, "msg": "pandad did not put the panda in the flash safety mode (ELM327)", "fatal": False,
                         "reason": "panda"}
-    assert view.status(d.snapshot()) == ("Panda not ready", "restart the comma")
+    assert view.status(d.snapshot()) == ("Panda not ready", "Restart the comma.")
     assert params.get_bool(epsflashd.SESSION) is False
 
   def test_the_slider_is_the_only_confirmation_and_stop_still_wins(self, tmp_path, monkeypatch):
@@ -852,22 +861,35 @@ class TestBackupFirst:
     assert r.sent == []
 
   def test_backup_with_passes_that_differ_is_not_recorded(self, tmp_path, monkeypatch, stock):
+    # not the known stock image, so a second read must match the first
     monkeypatch.setattr(S, "identify", lambda ctx, listen_s=0.0: dict(APP_STOCK))
+    other = patched(stock, [(0x20000, b"\x00")])
     per_pass = 0x60000 // 5 + 1
-    f = FlippingCcp(stock, flip_after=per_pass + 10)
+    f = FlippingCcp(other, flip_after=per_pass + 10)
     ctx = ctx_for(tmp_path, f)
     with pytest.raises(S.Abort, match="two code passes differ"):
       S.run_backup(ctx)
     assert ctx.store.backups() == []
     assert len([n for n in os.listdir(ctx.store.dumps) if "_code_" in n]) == 2      # both kept for a look
 
-  def test_backup_with_equal_passes_is_recorded_with_both_dumps(self, tmp_path, monkeypatch, stock):
+  def test_known_stock_is_read_once_and_settings_once(self, tmp_path, monkeypatch, stock):
     monkeypatch.setattr(S, "identify", lambda ctx, listen_s=0.0: dict(APP_STOCK))
-    ctx = ctx_for(tmp_path, FakeCcp(stock))
+    f = FakeCcp(stock)
+    ctx = ctx_for(tmp_path, f)
     e = S.run_backup(ctx)
-    assert e["code_sha256"] == P.sha256(stock) and e["code_is"] == "stock"
-    assert ctx.store.backups() == [e]
-    for k in ("code", "code_2", "data", "data_2"):
+    assert e["code_sha256"] == P.sha256(stock) and e["code_is"] == "stock" and e["code_proof"] == "known stock image"
+    assert ctx.store.backups() == [e] and "code_2" not in e and "data_2" not in e
+    assert sorted(os.listdir(ctx.store.dumps)) == sorted([e["code"], e["data"]])
+    # one code read and one data read: the 2026-12-14 backup's 2064 s of reads becomes about 1000 s
+    assert f.n_upload == -(-0x60000 // 5) + -(-0x8000 // 5)
+
+  def test_another_image_is_read_twice_and_recorded_with_both_dumps(self, tmp_path, monkeypatch, stock):
+    monkeypatch.setattr(S, "identify", lambda ctx, listen_s=0.0: dict(APP_STOCK))
+    other = patched(stock, [(0x20000, b"\x00")])
+    ctx = ctx_for(tmp_path, FakeCcp(other))
+    e = S.run_backup(ctx)
+    assert e["code_is"] == "unknown image" and e["code_proof"] == "two equal reads"
+    for k in ("code", "code_2", "data"):
       assert os.path.exists(os.path.join(ctx.store.dumps, e[k]))
 
 
@@ -898,7 +920,7 @@ def test_every_param_the_flasher_names_is_declared():
   names = set()
   for f in [*root.glob("*.py"), ui]:
     names |= set(re.findall(r'params\.(?:get|get_bool|put|put_bool|remove)\("(\w+)"', f.read_text()))
-  names |= {epsflashd.COMMAND, epsflashd.STATUS, epsflashd.SESSION, epsflashd.LOCK}
+  names |= {epsflashd.COMMAND, epsflashd.STATUS, epsflashd.SESSION, epsflashd.LOCK, epsflashd.LISTEN, epsflashd.PAGE}
   assert names and names <= DECLARED_KEYS, names - DECLARED_KEYS
 
 
@@ -943,6 +965,11 @@ class TestPassiveRead:
     ({**DONE_FLASH, "direction": "restore"}, False),
     ({**DONE_FLASH, "target_sha256": "00" * 32}, False),                    # not a released image
     ({**DONE_FLASH, "target_f188": "KSD5+3210X+Z+00"}, False),              # the unit reports another F188
+    # an update stopped before any erase (the owner's car, 2026-12-15): the unit holds the source it checked
+    ({"direction": "update", "phase": "aborted before erase", "erased_blocks": [], "target_sha256": "11" * 32,
+      "source_sha256": ANGLE_RELEASE["result_sha256"]}, True),
+    ({"direction": "update", "phase": "aborted after erase", "erased_blocks": ["0x50000"], "target_sha256": "11" * 32,
+      "source_sha256": ANGLE_RELEASE["result_sha256"]}, False),
     (None, False),
   ])
   def test_a_silent_unit_is_recognized_by_its_own_finished_flash(self, monkeypatch, journal, recognized):
@@ -1032,7 +1059,7 @@ class TestKeyRefusal:
     wait(d)
     assert runs == ["flash"] and d.result["reason"] == "key"
     snap = d.snapshot()
-    assert snap["key_refused"] and view.status(snap) == ("Key refused", "car off 10 min, then retry")
+    assert snap["key_refused"] and view.status(snap) == ("Key refused", "Ignition off for 10 min, then try again.")
     assert any("key refused" in g for g in snap["gates_erase"]) and not any("key" in g for g in snap["gates_backup"])
     assert view.buttons(snap) and all(not enabled for a, enabled in view.buttons(snap) if a != "log")
     # a second try sends nothing
@@ -1046,7 +1073,7 @@ class TestKeyRefusal:
     assert d.key_refused() is not None
     d.sm.p = {**OK_PANDA, "ignition": False}
     d.update()
-    d.ign_off_since -= epsflashd.KEY_REST_S + 1
+    d.watch.off_since -= epsflashd.KEY_REST_S + 1
     d.update()
     assert d.key_refused() is None
 
@@ -1067,7 +1094,9 @@ class TestKeyRefusal:
     d.handle({"cmd": "install"})
     wait(d)
     assert d.result["reason"] == "programming" and d.key_refused() is None
-    assert view.status(d.snapshot()) == ("EPS said not now", "engine off, charger on")
+    assert view.status(d.snapshot())[0] == "EPS not ready"
+    # nothing seen of a rest: how to get the EPS ready
+    assert view.card(d.snapshot()) == view.Card("eps not ready", "", None, "Press START once for ignition off. Wait 4 min.")
 
   def test_a_refusal_logs_its_context_and_names_the_ignition_cycle(self, tmp_path, monkeypatch):
     d, _ = daemon(tmp_path, monkeypatch, rpm=800.0)
@@ -1081,18 +1110,18 @@ class TestKeyRefusal:
     d.update()                       # the engine runs this ignition cycle
     d.sm.rpm = 0.75
     d.update()                       # then is switched off, the ignition stays on
-    assert d.engine() is False and d.engine_ran
+    assert d.engine() is False and d.watch.engine_ran
     d.handle({"cmd": "install"})
     wait(d)
     ctx = d.result["context"]
     assert ctx["engine_ran_this_cycle"] and ctx["engine"] is False and ctx["eps_volts"] == 12.0
     assert ctx["ignition_on_s"] is not None and ctx["battery_min_v"] == 13.6
     assert any("refusal context" in line for line in d.status.snapshot()["lines"])
-    assert view.status(d.snapshot()) == ("EPS said not now", "ignition off/on, no engine")
+    assert view.status(d.snapshot()) == ("EPS not ready", "Engine off 4 min, then ignition off and on.")
     # an ignition cycle forgets the engine
     d.sm.p = {**OK_PANDA, "ignition": False}
     d.update()
-    assert not d.engine_ran
+    assert not d.watch.engine_ran
 
 
 def test_no_backup_or_erase_before_the_car_was_read(tmp_path):
@@ -1104,7 +1133,7 @@ def test_no_backup_or_erase_before_the_car_was_read(tmp_path):
   wait(d)
   assert sent == [] and d.result["reason"] == "vin"
   assert any("car not read" in g for g in d.gates(S.VOLTAGE_BACKUP_MV))
-  assert view.gate_phrase(d.gates(S.VOLTAGE_BACKUP_MV)).startswith("start car once")
+  assert view.gate_text(d.gates(S.VOLTAGE_BACKUP_MV)).startswith("Start the car once")
 
 
 class TestLoop:
@@ -1140,7 +1169,7 @@ class TestStale:
   def test_no_status_after_the_grace_is_a_dead_flasher(self):
     assert not view.stale(None, now=10.0, opened=8.0)
     assert view.stale(None, now=10.0 + view.START_GRACE_S, opened=10.0 - 0.1)
-    assert view.status(None, True) == ("Flasher not running", "restart the comma")
+    assert view.status(None, True) == ("Flasher not running", "Restart the comma.")
 
   def test_an_old_status_is_a_dead_flasher(self):
     assert not view.stale({"t": 100.0}, now=101.0, opened=0.0)
@@ -1175,7 +1204,16 @@ def test_patches_are_parsed_once_until_they_change(tmp_path, monkeypatch, stock,
 def test_backup_reminder_until_install():
   st = {"identity": APP_STOCK, "gates_erase": [], "gates_backup": [], "backup": {"ts": "t"},
         "offers": {"backup": True, "flash": True}}
-  assert view.status(st) == ("Stock firmware", "copy backup off device")
+  assert view.status(st) == ("Stock firmware", "Copy the backup off the comma.")
+
+
+def rest(d):
+  """The car watch as after a rest and a clean ignition-on (the rest is TestCarWatch's)."""
+  d.watch.engine_off_since = time.monotonic() - 2 * epsflashd.REST_S
+  d.watch.on_engine_off_s, d.watch.engine_ran = epsflashd.REST_S, False
+
+
+RUNNING_FROM_APP = "engine running: switch it off, then 4 min"
 
 
 class TestEngine:
@@ -1183,18 +1221,20 @@ class TestEngine:
     d, _ = daemon(tmp_path, monkeypatch, rpm=0.75)
     assert d.engine() is None                      # nothing read yet
     d.update()
+    rest(d)
     assert d.engine() is False
     assert d.snapshot()["engine"] is False
     assert d.gates(S.VOLTAGE_ERASE_MV, keyed=True) == []
     d.sm.rpm = 720.0
     d.update()
     assert d.engine() is True
-    assert d.snapshot()["gates_erase"] == ["engine running: switch the engine off"]
+    assert d.snapshot()["gates_erase"] == [RUNNING_FROM_APP]
     assert d.snapshot()["gates_backup"] == []
 
   def test_a_stale_engine_reading_blocks_the_erase(self, tmp_path, monkeypatch):
     d, _ = daemon(tmp_path, monkeypatch, rpm=0.75)
     d.update()
+    rest(d)
     d.rpm = (d.rpm[0] - epsflashd.ENGINE_FRESH_S - 0.1, d.rpm[1])
     assert d.engine() is None
     assert d.gates(S.VOLTAGE_ERASE_MV) == ["no engine signal yet"]
@@ -1203,7 +1243,7 @@ class TestEngine:
     # session.py re-checks with ctx.gates(VOLTAGE_ERASE_MV) right before the erase: that is the engine-off check
     d, _ = daemon(tmp_path, monkeypatch, rpm=900.0)
     d.update()
-    assert "engine running: switch the engine off" in d.gates(S.VOLTAGE_ERASE_MV)
+    assert RUNNING_FROM_APP in d.gates(S.VOLTAGE_ERASE_MV)
     assert d.gates(S.VOLTAGE_BACKUP_MV) == []
     assert d.gates(S.VOLTAGE_BACKUP_FLOOR_MV, voltage_only=True) == []
 
@@ -1278,3 +1318,423 @@ class TestRefusalContext:
     out = S.refusal_context(ctx)
     assert out["eps_session"] == "extended" and out["eps_volts"] == 13.9 and out["eps_rpm"] == 800.0
     assert u.sent[-1] == b"\x10\x01" and b"\x10\x02" not in u.sent and not any(r[0] == 0x27 for r in u.sent)
+
+
+# ------------------------------------------------------------------ the car watch, the rest gates and the guided card
+
+class TestCarWatch:
+  """The rest: the ignition comes on with the engine off REST_S before it (advice: the EPS has the last word)."""
+  def feed(self, w, t, ign, engine=False, frames=0, power_save=False):
+    w.feed(t, ign, engine, frames, power_save)
+
+  def test_off_then_on_after_the_rest_is_ready_at_once(self):
+    log = []
+    w = epsflashd.CarWatch(log.append)
+    self.feed(w, 0, True, engine=True)
+    assert w.engine_ran and not w.rested(0)
+    self.feed(w, 1, False, power_save=True)           # car off: the engine stops with it
+    self.feed(w, 1 + epsflashd.REST_S, True)
+    assert w.rested(1 + epsflashd.REST_S) and not w.engine_ran
+    assert log[-1] == f"ignition on, engine off {epsflashd.REST_S:.0f} s: rested"
+
+  def test_an_early_ignition_needs_a_cycle(self):
+    # the owner's car, 2026-12-15: on 14 s after the stop, still refused at 159 s; off and on again later: accepted
+    w = epsflashd.CarWatch()
+    self.feed(w, 0, True, engine=True)
+    self.feed(w, 1, False, power_save=True)
+    self.feed(w, 15, True)
+    assert w.rest_problem(15) == "wait"
+    t = 1 + epsflashd.REST_S
+    self.feed(w, t, True)
+    assert not w.rested(t) and w.rest_problem(t) == "cycle"
+    self.feed(w, t + 1, False, power_save=True)
+    self.feed(w, t + 4, True)
+    assert w.rested(t + 4) and w.rest_problem(t + 4) is None
+
+  def test_no_history_counts_from_now(self):
+    w = epsflashd.CarWatch()
+    self.feed(w, 0, True)                             # ignition on, engine off, nothing known before
+    assert not w.rested(0) and w.engine_off_s(0) == 0
+    self.feed(w, epsflashd.REST_S, True)
+    assert w.rest_problem(epsflashd.REST_S) == "unknown"     # its ignition-on unseen: the EPS may well be ready
+
+  def test_the_engine_starting_spends_the_rest(self):
+    w = epsflashd.CarWatch()
+    self.feed(w, 0, False)
+    self.feed(w, epsflashd.REST_S, True)
+    assert w.rested(epsflashd.REST_S)
+    self.feed(w, epsflashd.REST_S + 1, True, engine=True)
+    assert not w.rested(epsflashd.REST_S + 1) and w.engine_ran
+    self.feed(w, epsflashd.REST_S + 2, True, engine=None)     # a stale engine signal is not a stop
+    assert w.engine_on
+
+  def test_the_bus_going_quiet_ends_the_wait_early(self):
+    log = []
+    w = epsflashd.CarWatch(log.append)
+    self.feed(w, 0, True, engine=True)
+    self.feed(w, 1, False, frames=40)
+    for t in range(2, 30):
+      self.feed(w, t, False, frames=40 if t < 20 else 0)
+    assert w.bus() == "asleep" and w.quiet_after_s == 18 and "bus quiet 18 s after off" in log
+    self.feed(w, 41, True)
+    assert w.rested(41)
+
+  def test_the_bus_reads_awake_while_frames_come(self):
+    w = epsflashd.CarWatch()
+    self.feed(w, 0, False, frames=10)
+    self.feed(w, 1, False, frames=10)
+    assert w.bus() == "awake"
+
+  def test_an_unwatched_bus_is_never_called_quiet(self):
+    w = epsflashd.CarWatch()
+    self.feed(w, 0, False, power_save=True)
+    for t in range(1, 60):
+      self.feed(w, t, False, power_save=True)
+    assert w.quiet_after_s is None and w.bus() == "unknown"
+
+
+class TestCarWatchRecord:
+  """The car watch across a restart of epsflashd (leaving the page goes onroad) or of the comma (car_watch.json)."""
+  W0 = 1_800_000_000.0     # wall clock at the first comma's boot
+
+  def watch(self, tmp_path, boot_wall, log=None):
+    return epsflashd.CarWatch(log.append if log is not None else None, path=str(tmp_path / epsflashd.WATCH_FILE),
+                              wall_offset=boot_wall)
+
+  def test_a_comma_shut_down_during_the_rest_keeps_it(self, tmp_path):
+    w = self.watch(tmp_path, self.W0)
+    w.feed(90, True, True, 0, True)
+    w.feed(100, False, False, 0, True)        # car off at boot + 100 s
+    w.feed(130, False, False, 0, True)        # then the comma shuts down (battery under 11.8 V)
+    # START twice 200 s after the car went off: the panda boots the comma, the flasher starts 40 s later
+    log = []
+    w2 = self.watch(tmp_path, self.W0 + 300, log)
+    w2.feed(40, True, False, 0, True)
+    assert w2.engine_off_s(40) == 240 and w2.on_engine_off_s == 200
+    assert w2.rested(40) is (200 >= epsflashd.REST_S) and "comma booted" in log[0]
+
+  def test_leaving_the_page_keeps_the_ignition_cycle(self, tmp_path):
+    # the page left with the ignition on: onroad, the flasher killed; back on the page 20 s later
+    w = self.watch(tmp_path, self.W0)
+    w.feed(0, False, False, 0, True)
+    t = epsflashd.REST_S + 10
+    w.feed(t, True, False, 0, True)           # a good ignition-on
+    assert w.rested(t)
+    w2 = self.watch(tmp_path, self.W0)
+    w2.feed(t + 20, True, False, 0, True)
+    assert w2.rested(t + 20) and w2.engine_off_s(t + 20) == t + 20
+
+  def test_a_long_gap_counts_from_now(self, tmp_path):
+    w = self.watch(tmp_path, self.W0)
+    w.feed(0, True, False, 0, True)
+    gap = epsflashd.WATCH_GAP_S + 5
+    w2 = self.watch(tmp_path, self.W0)
+    w2.feed(gap, True, False, 0, True)
+    assert w2.engine_off_s(gap) == 0 and not w2.rested(gap)
+
+  def test_a_late_start_after_the_boot_counts_from_now(self, tmp_path):
+    # the comma booted on the ignition but the flasher came up later (onroad until the page): maybe driven
+    w = self.watch(tmp_path, self.W0)
+    w.feed(100, False, False, 0, True)
+    w2 = self.watch(tmp_path, self.W0 + 1000)
+    t = epsflashd.BOOT_RESUME_S + 1
+    w2.feed(t, True, False, 0, True)
+    assert w2.engine_off_s(t) == 0
+
+  def test_a_running_engine_in_the_record_counts_from_the_boot(self, tmp_path):
+    w = self.watch(tmp_path, self.W0)
+    w.feed(100, True, True, 0, True)
+    w2 = self.watch(tmp_path, self.W0 + 200)
+    w2.feed(30, True, False, 0, True)
+    assert w2.engine_off_s(30) == 30
+
+  def test_a_moved_clock_trusts_nothing(self, tmp_path):
+    w = self.watch(tmp_path, self.W0)
+    w.feed(100, False, False, 0, True)
+    w2 = self.watch(tmp_path, self.W0 - 10_000)            # wall clock went backwards
+    w2.feed(40, True, False, 0, True)
+    assert w2.engine_off_s(40) == 0
+
+  def test_no_record_and_a_bad_record(self, tmp_path):
+    (tmp_path / epsflashd.WATCH_FILE).write_text("not json")
+    w = self.watch(tmp_path, self.W0)
+    w.feed(0, True, False, 0, True)
+    assert w.engine_off_s(0) == 0
+
+
+class TestRestGates:
+  def test_the_rest_is_advice_the_eps_decides(self):
+    # a rest not seen never blocks: the EPS accepts or refuses 10 02 itself, and a refusal changes nothing
+    for rest in (None, "wait", "cycle", "running"):
+      assert gates(engine=False, engine_need="off", rest=rest) == []
+    assert gates(engine=True, engine_need="off", rest="running") == ["engine running: switch it off, then 4 min"]
+
+  def test_a_recovery_from_the_boot_skips_them(self):
+    assert gates(engine=True, engine_need="off", rest="") == ["engine running: switch the engine off"]
+
+  def test_the_daemon_never_blocks_on_the_rest(self, tmp_path, monkeypatch):
+    d, _ = daemon(tmp_path, monkeypatch)
+    d.update()
+    d.identity = dict(APP_STOCK)
+    assert d.watch.rest_problem(time.monotonic()) == "unknown"       # nothing known: the ignition-on unseen
+    assert d.gates(S.VOLTAGE_ERASE_MV) == []
+
+  def test_listen_follows_the_page_and_events_reach_car_log(self, tmp_path, monkeypatch):
+    d, params = daemon(tmp_path, monkeypatch)
+    d.update()
+    assert not params.get_bool(epsflashd.LISTEN)
+    params.put(epsflashd.PAGE, time.monotonic())
+    d.update()
+    assert params.get_bool(epsflashd.LISTEN)
+    params.put(epsflashd.PAGE, time.monotonic() - 10)
+    d.update()
+    assert not params.get_bool(epsflashd.LISTEN)
+    with open(os.path.join(d.store().logs, "car.log")) as f:
+      assert "watching: ignition on, engine off from now" in f.read()
+    assert d.snapshot()["car"]["ignition"] is True
+
+  def test_the_watch_listens_without_the_page_while_the_rest_is_unknown(self, tmp_path, monkeypatch):
+    d, params = daemon(tmp_path, monkeypatch, panda={**OK_PANDA, "ignition": False})
+    monkeypatch.setattr(d, "panda", lambda: {**OK_PANDA, "ignition": False, "power_save": True, "rx0": 0})
+    d.update()            # the first reading starts the watch; the next tick asks for the bus
+    d.update()
+    assert params.get_bool(epsflashd.LISTEN)
+
+
+class TestBusProbe:
+  """With the ignition off and no rest known, the bus is checked a slice of each minute without the page."""
+  def test_a_slice_of_each_minute_until_the_bus_sleeps(self):
+    log = []
+    w = epsflashd.CarWatch(log.append)
+    w.feed(0, False, False, 0, True)                  # a fresh start, the car off: nothing known
+    assert w.wants_listen(0) and w.wants_listen(epsflashd.PROBE_LISTEN_S - 1)
+    assert not w.wants_listen(epsflashd.PROBE_LISTEN_S)
+    assert w.wants_listen(epsflashd.PROBE_EVERY_S)
+    for t in range(1, 8):                             # a car parked a while: quiet at once
+      w.feed(t, False, False, 0, False)
+    assert w.quiet and w.rest_due(8) and not w.wants_listen(epsflashd.PROBE_EVERY_S)
+
+  def test_no_probe_with_the_ignition_on_or_after_the_rest(self):
+    w = epsflashd.CarWatch()
+    w.feed(0, True, False, 0, True)
+    assert not w.wants_listen(0)
+    w = epsflashd.CarWatch()
+    w.feed(0, False, False, 0, True)
+    assert not w.wants_listen(epsflashd.REST_S + epsflashd.PROBE_EVERY_S * 4)
+
+
+class TestUnknownRest:
+  """An ignition-on before the watch began (a comma restart, an update) is neither early nor late: unknown."""
+  def test_on_at_start_is_unknown_and_a_seen_edge_is_known(self):
+    w = epsflashd.CarWatch()
+    w.feed(0, True, False, 0, True)
+    assert w.on_engine_off_s is None and w.rest_problem(0) == "unknown" and not w.rested(0)
+    w.feed(1, False, False, 0, True)
+    w.feed(2, True, False, 0, True)
+    assert w.rest_problem(2) == "wait"
+
+  def test_the_record_keeps_it(self, tmp_path):
+    path = str(tmp_path / epsflashd.WATCH_FILE)
+    w = epsflashd.CarWatch(path=path, wall_offset=1_800_000_000.0)
+    w.feed(0, True, False, 0, True)
+    w2 = epsflashd.CarWatch(path=path, wall_offset=1_800_000_000.0)
+    w2.feed(10, True, False, 0, True)
+    assert w2.rest_problem(10) == "unknown"
+
+  def test_the_button_is_offered_at_once(self):
+    v5 = {"where": "app", "f188": "KSD5+3210X+C+00", "modified": True, "recognized": True, "build": 18,
+          "result_sha256": "24c06ac3a230df0dc0bae04d8a3a9d646e0a591a7581f057142e5b1497a1595c"}
+    car = {"ignition": True, "rested": False, "engine_ran": False, "engine_off_s": 10.0, "rest_s": 240.0}
+    st = {"identity": v5, "gates_erase": [], "gates_backup": [], "engine": False,
+          "offers": {"update": True, "update_to": 19}, "car": {**car, "rest": "unknown"}}
+    c = view.card(st)
+    assert (c.title, c.detail) == ("update", "Parked 4 min? Tap update.") and c.sub == view.angle_line(st)
+    assert view.card({**st, "car": {**car, "rest": "wait"}}).title == "engine off"
+    assert view.card(stock_ready(car={**car, "rest": "unknown"})) == \
+      view.Card("install", "step 4 of 5", None, "Parked 4 min? Tap install.")
+
+
+def test_the_page_names_releases_as_released():
+  v5 = {"where": "app", "f188": "KSD5+3210X+C+00", "modified": True, "recognized": True, "build": 18,
+        "result_sha256": "24c06ac3a230df0dc0bae04d8a3a9d646e0a591a7581f057142e5b1497a1595c"}
+  st = {"identity": v5, "gates_erase": [], "gates_backup": [],
+        "offers": {"update": True, "update_to": 19,
+                   "patch": {"result_sha256": "cedbe5c7e45751ba2728418f7c1aca81946921bae673f5edb8c6c5b306616df1"}}}
+  assert view.status(st) == ("Angle firmware", "V5, update to V5.1")
+  assert [view.release_name(build=b) for b in (16, 17, 18, 19)] == ["V3", "V4", "V5", "V5.1"]
+  assert view.release_name(build=10) is None          # before the numbering: "build 0A"
+
+
+def test_the_battery_reading_never_equals_its_need():
+  assert view.gate_text(["battery 11.29 V, need 11.3 V (charger on)"]) == \
+    "Battery 11.29 V, needs 11.3 V. Charge the battery."
+  assert view.gate_text(["battery 11.12 V, need 11.3 V (charger on)"]) == "Battery 11.1 V, needs 11.3 V. Charge the battery."
+
+
+def test_a_stop_by_a_check_before_the_erase_says_which(tmp_path, monkeypatch):
+  d, _ = daemon(tmp_path, monkeypatch)
+  monkeypatch.setattr(S, "identify", lambda ctx, listen_s=0.0: dict(APP_STOCK))
+
+  def dipped(ctx, step, resume=False):
+    ctx.status.set(stopped_by=["battery 11.29 V, need 11.3 V (charger on)"])
+    raise S.Abort("stopped, nothing erased: not confirmed")
+  monkeypatch.setattr(S, "run_flash", dipped)
+  monkeypatch.setattr(epsflashd, "resolve", lambda action, j, i: "flash")
+  d.handle({"cmd": "install"})
+  wait(d)
+  assert d.result["reason"] == "gate"
+  assert view.status(d.snapshot()) == ("Stopped", "Battery 11.29 V, needs 11.3 V. Charge the battery.")
+
+
+class TestAutoRead:
+  """The EPS answers only with the ignition on: with the page open, it is read again once the ignition is on."""
+
+  def test_ignition_on_reads_the_eps_by_itself(self, tmp_path, monkeypatch):
+    d, params = daemon(tmp_path, monkeypatch, panda={**OK_PANDA, "ignition": False})
+    reads = []
+    monkeypatch.setattr(d, "handle", lambda cmd: reads.append(cmd["cmd"]))
+    params.put(epsflashd.PAGE, time.monotonic())
+    d.identity = {"where": None}
+    d.update()
+    assert reads == []                                   # ignition off: the EPS cannot answer
+    d.sm.p = OK_PANDA
+    d.update()
+    assert reads == []                                   # just on: the EPS still starting
+    d.watch.on_since -= epsflashd.AUTO_READ_AFTER_S
+    d.update()
+    d.update()
+    assert reads == ["identify"]                         # once
+    d.auto_read_at -= epsflashd.AUTO_READ_EVERY_S
+    d.update()
+    assert reads == ["identify"] * 2                     # again while it gives no answer
+    d.identity = dict(APP_M1)
+    d.auto_read_at -= epsflashd.AUTO_READ_EVERY_S
+    d.update()
+    assert reads == ["identify"] * 2                     # answered: done
+
+  def test_not_without_the_page(self, tmp_path, monkeypatch):
+    d, _ = daemon(tmp_path, monkeypatch)
+    reads = []
+    monkeypatch.setattr(d, "handle", lambda cmd: reads.append(cmd["cmd"]))
+    d.update()
+    d.watch.on_since -= epsflashd.AUTO_READ_AFTER_S
+    d.update()
+    assert reads == []
+
+  def test_the_page_says_ignition_on_instead_of_an_error(self):
+    off = {"identity": {"where": None}, "state": "failed", "action": "identify", "result": {"msg": "no answer"},
+           "car": {"ignition": False}}
+    assert view.status(off) == ("Ignition on", "Press START twice, no brake, to read the EPS.")
+    assert view.status({**off, "identity": None, "car": {"ignition": True}})[0] == "Can't read EPS"
+
+
+class TestGateText:
+  def test_the_battery_goes_first_and_whole_sentences_only(self):
+    gates = ["engine running: switch it off, then 4 min", "battery 11.40 V, need 11.5 V (charger on)"]
+    assert view.gate_text(gates) == "Battery 11.4 V, needs 11.5 V. Charge the battery."
+    assert view.gate_text(gates[:1]) == "Switch the engine off, then wait 4 min."
+    assert view.gate_text(["onroad: going offroad", "ignition off"]) == \
+      "Wait: going offroad. Press START twice, no brake, for ignition on."
+    # a second sentence only where it fits the three lines
+    assert view.gate_text(["ignition off", "no engine signal yet"]) == "Press START twice, no brake, for ignition on."
+    assert view.gate_text(["ignition off", "no engine signal yet"], parts=1) == "Press START twice, no brake, for ignition on."
+
+
+def stock_ready(**kw):
+  st = {"identity": APP_STOCK, **GATES_OK, "backup": {"ts": "t"}, "offers": {"backup": True, "flash": True},
+        "car": {"ignition": True, "rested": True, "engine_ran": False, "engine_off_s": 300.0, "rest_s": 240.0,
+                "bus": "unknown", "off_s": None}, "engine": False}
+  for k, v in kw.items():
+    if k == "car":
+      st["car"] = {**st["car"], **v}
+    else:
+      st[k] = v
+  return st
+
+
+class TestGuide:
+  """The stock install path as the owner's five steps, on the download card."""
+
+  def test_step_1_back_up_with_the_engine_running(self):
+    st = {"identity": APP_STOCK, **GATES_OK, "offers": {"backup": True}}
+    assert view.card(st) == view.Card("back up", "step 1 of 5", None, "Stay parked, engine on. About 17 min.")
+    off = {**st, "gates_backup": ["engine off: start the engine (or a charger)"]}
+    assert view.card(off) == view.Card("start engine", "step 1 of 5", None, "Start the engine and stay parked.")
+    low = {**st, "gates_backup": ["battery 11.80 V, need 12.0 V (engine running or a charger)"]}
+    assert view.card(low).tone == "warn"
+    run = {"identity": APP_STOCK, "busy": True, "state": "running", "action": "backup", "pct": 62, "eta_s": 780}
+    assert view.card(run) == view.Card("backing up", "step 1 of 5", 0.62, "62% | 13 min left", "busy")
+
+  def test_step_2_car_off_counts_down(self):
+    wait = {"rested": False, "engine_off_s": 37.0, "rest_s": 240.0}
+    assert view.card(stock_ready(car={**wait, "ignition": False})) == \
+      view.Card("engine off", "step 2 of 5", 37 / 240, "3:23 left. Keep the engine off.", "busy")
+    # on now (the backup's engine, or on too soon): switch it off first
+    assert view.card(stock_ready(car={**wait, "ignition": True})).detail == "Press START once for ignition off. Wait 4 min."
+    low = stock_ready(car={**wait, "ignition": False}, battery_v=11.6)
+    assert view.card(low).detail == "3:23 left. Charge the battery."
+    assert view.card(stock_ready(engine=True, car={"rested": False, "engine_off_s": None})) == \
+      view.Card("engine off", "step 2 of 5", None, "Switch the engine off. Wait 4 min.")
+
+  def test_step_3_ignition_on_without_the_engine(self):
+    st = stock_ready(car={"ignition": False, "rested": False, "engine_off_s": 241.0, "rest_s": 240.0})
+    assert view.card(st) == view.Card("ignition on", "step 3 of 5", None, "Press START twice, no brake.")
+    early = stock_ready(car={"ignition": True, "rested": False, "engine_off_s": 241.0, "rest_s": 240.0})
+    assert view.card(early).title == "engine off"
+    assert view.card(stock_ready()).title == "install"
+
+  def test_step_4_install_then_step_5(self):
+    assert view.card(stock_ready()) == view.Card("install", "step 4 of 5", None, "Tap install. About 1 min.")
+    low = stock_ready(gates_erase=["battery 11.42 V, need 11.5 V (charger on)"], battery_v=11.42)
+    assert view.card(low) == view.Card("install", "step 4 of 5", None, "Battery 11.4 V, needs 11.5 V. Charge the battery.",
+                                       "warn")
+    run = {"busy": True, "state": "running", "action": "install", "pct": 40}
+    assert view.card(run) == view.Card("installing", "step 4 of 5", 0.4, "40% | keep the ignition on", "busy")
+    assert view.card({"state": "done", "action": "install"}) == view.Card("installed", "step 5 of 5", None, "Ignition off and on to clear the dash.")
+
+  def test_other_states_are_the_status_on_the_same_card(self):
+    st = {"identity": BOOT, **GATES_OK, "journal": {"direction": "flash"}, "offers": {"resume": True}}
+    assert view.card(st) == view.Card("flash unfinished", "", None, "No steering assist until it is finished.")
+    assert view.card({"state": "failed", "action": "install"}).tone == "warn"
+    assert view.card(None, is_stale=True) == view.Card("flasher not running", "", None, "Restart the comma.", "error")
+
+  def test_the_backup_note_until_the_install(self):
+    assert view.note(stock_ready()) == view.NOTE_BACKUP
+    assert view.note({"identity": APP_M1, "backup": {"ts": "t"}}) is None
+
+  def test_every_card_text_is_short(self):
+    cards = [view.card(stock_ready(**kw)) for kw in (
+      {}, {"car": {"rested": False}}, {"car": {"engine_ran": True}}, {"car": {"ignition": False, "off_s": 3.0, "bus": "awake"}},
+      {"car": {"ignition": False, "off_s": 130.0}}, {"gates_erase": ["onroad: going offroad", "ignition off"]})]
+    cards += [view.card({"busy": True, "state": "running", "action": a, "pct": 99, "eta_s": 3000})
+              for a in ("backup", "install")]
+    for c in cards:
+      # the detail wraps under the step line (the mici test measures it)
+      assert len(c.title) <= view.CARD_HEADER_MAX and len(c.detail) <= 2 * view.CARD_DETAIL_MAX, c
+
+
+def test_bus_frames_come_from_the_panda_count_not_the_can_batch(tmp_path, monkeypatch):
+  # epsflashd's can socket keeps only its latest batch (1 in 10 at its 10 Hz): the panda's own bus 0 count misses none
+  d, _ = daemon(tmp_path, monkeypatch, panda={**OK_PANDA, "ignition": False})
+  seen = []
+  monkeypatch.setattr(d.watch, "feed", lambda now, ign, engine, frames, power_save: seen.append(frames))
+  for rx in (100, 140, 140, 3):        # a wrap of the 32-bit count reads as the frames since
+    monkeypatch.setattr(d, "panda", lambda rx=rx: {**OK_PANDA, "ignition": False, "power_save": False, "rx0": rx})
+    d.update()
+  assert seen == [0, 40, 0, (3 - 140) & 0xFFFFFFFF]
+
+
+def test_a_write_drops_the_fingerprint_cache_so_the_new_eps_is_read(tmp_path, monkeypatch):
+  # card reuses CarParamsCache's carFw until the comma restarts; the angle-mode toggle follows carFw
+  d, params = daemon(tmp_path, monkeypatch)
+  monkeypatch.setattr(S, "identify", lambda ctx, listen_s=0.0: dict(APP_STOCK))
+  monkeypatch.setattr(S, "identify_known", lambda ctx, listen_s=0.0: dict(APP_M1))
+  monkeypatch.setattr(S, "run_flash", lambda ctx, step, resume=False: {"target_f188": "KSD5+3210X+C+00"})
+  monkeypatch.setattr(epsflashd, "resolve", lambda action, j, i: "flash" if action == "install" else action)
+  params.put("CarParamsCache", b"old")
+  d.handle({"cmd": "identify"})
+  wait(d)
+  assert params.get("CarParamsCache") == b"old"
+  d.handle({"cmd": "install"})
+  wait(d)
+  assert d.result["ok"] and params.get("CarParamsCache") is None
