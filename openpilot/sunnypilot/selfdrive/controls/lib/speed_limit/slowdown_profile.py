@@ -6,9 +6,9 @@ Profile indices are shared with the SpeedLimitSlowdownProfile UI parameter:
 """
 
 PROFILES = (
-  (150., -0.8),  # Gentle: start distance (m), target deceleration (m/s^2)
-  (100., -1.2),  # Normal
-  (50., -1.8),   # Sporty
+  (200., -0.6),  # Gentle: earlier, softer slowdown
+  (150., -0.8),  # Normal: previous Gentle behavior
+  (100., -1.2),  # Sporty: later, firmer slowdown
 )
 DEFAULT_PROFILE = 1
 PARAM = "SpeedLimitSlowdownProfile"
