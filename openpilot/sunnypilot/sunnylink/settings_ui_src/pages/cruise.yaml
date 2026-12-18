@@ -314,7 +314,7 @@ sections:
     - key: SpeedLimitSlowdownProfile
       widget: multiple_button
       title: Speed Limit Slowdown
-      description: Choose how early to begin slowing for a lower map speed limit and the maximum deceleration. Gentle starts 200 m early (−0.6 m/s²), Normal 150 m early (−0.8 m/s²), and Sporty 100 m early (−1.2 m/s²).
+      description: The profile deceleration determines the trigger distance for a lower map speed limit. Once slowdown begins, braking is recalculated continuously from the remaining distance and can be stronger or weaker than the profile value. Gentle uses 0.6 m/s², Normal 0.8 m/s², and Sporty 1.2 m/s² for trigger-distance planning.
       options:
       - value: 0
         label: Gentle
