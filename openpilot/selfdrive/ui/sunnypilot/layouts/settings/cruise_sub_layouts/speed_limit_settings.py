@@ -85,7 +85,7 @@ class SpeedLimitSettingsLayout(Widget):
 
     self._slowdown_profile = multiple_button_item_sp(
       title=lambda: tr("Slowdown Profile"),
-      description=lambda: tr("How early and gently to slow for a lower speed limit. Gentle: 150 m / -0.8 m/s². Normal: 100 m / -1.2 m/s². Sporty: 50 m / -1.8 m/s²."),
+      description=lambda: tr("How early and gently to slow for a lower speed limit. Gentle: 200 m / -0.6 m/s². Normal: 150 m / -0.8 m/s². Sporty: 100 m / -1.2 m/s²."),
       buttons=[lambda: tr("Gentle"), lambda: tr("Normal"), lambda: tr("Sporty")],
       param="SpeedLimitSlowdownProfile",
       button_width=280,
