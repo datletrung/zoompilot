@@ -228,7 +228,7 @@ class SpeedLimitResolver:
         self._latched_lower_limit = next_speed_limit
         self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
         self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
-    else:
+    elif next_speed_limit > 0.:
       self._pending_lower_limit = 0.
       self._pending_lower_limit_trigger_distance = 0.
 
