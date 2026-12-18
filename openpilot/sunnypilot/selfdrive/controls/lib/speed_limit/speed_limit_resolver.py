@@ -39,7 +39,7 @@ class SpeedLimitResolver:
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
     self.frame = -1
-    self.slowdown_distance, self.slowdown_decel = read_profile(self.params)
+    self.slowdown_decel = read_profile(self.params)
     self._latched_lower_limit = 0.
 
     self._car_reports = car_shows_limit(CP, CP_SP)
@@ -113,7 +113,7 @@ class SpeedLimitResolver:
       self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
       self.tier_offsets = self._read_tier_offsets()
       self.lookahead_higher = self._read_map_lookahead()
-      self.slowdown_distance, self.slowdown_decel = read_profile(self.params)
+      self.slowdown_decel = read_profile(self.params)
 
   def _read_tier_offsets(self) -> list[int]:
     return [int(self.params.get(p, return_default=True)) for p in SPEED_LIMIT_OFFSET_TIER_PARAMS]
@@ -149,16 +149,15 @@ class SpeedLimitResolver:
     return self._get_speed_limit_offset_for(self.speed_limit)
 
   def _get_lower_limit_lookahead_distance(self, next_speed_limit: float) -> float:
-    # Use the upcoming limit (including its configured offset) to calculate how far
-    # ahead we need to select it. The profile distance remains a minimum lookahead,
-    # while the kinematic distance grows with speed and the size of the speed drop.
+    # The profile deceleration defines the trigger distance. Once the lower
+    # limit is selected, its target is latched while the map's remaining distance
+    # continues updating every cycle for the required-deceleration calculation.
     target_speed = max(0., next_speed_limit + self._get_speed_limit_offset_for(next_speed_limit))
     decel = abs(self.slowdown_decel)
     if decel <= 0. or self.v_ego <= target_speed:
-      return self.slowdown_distance
+      return 0.
 
-    braking_distance = (self.v_ego ** 2 - target_speed ** 2) / (2. * decel)
-    return max(self.slowdown_distance, braking_distance)
+    return (self.v_ego ** 2 - target_speed ** 2) / (2. * decel)
 
   def _reset_limit_sources(self, source: custom.LongitudinalPlanSP.SpeedLimit.Source) -> None:
     self.limit_solutions[source] = 0.
