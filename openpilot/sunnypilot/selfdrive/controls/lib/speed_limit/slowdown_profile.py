@@ -6,15 +6,15 @@ Profile indices are shared with the SpeedLimitSlowdownProfile UI parameter:
 """
 
 PROFILES = (
-  (200., -0.6),  # Gentle: earlier, softer slowdown
-  (150., -0.8),  # Normal: previous Gentle behavior
-  (100., -1.2),  # Sporty: later, firmer slowdown
+  -0.6,  # Gentle: earlier, softer slowdown
+  -0.8,  # Normal: previous Gentle behavior
+  -1.2,  # Sporty: later, firmer slowdown
 )
 DEFAULT_PROFILE = 1
 PARAM = "SpeedLimitSlowdownProfile"
 
 
-def read_profile(params) -> tuple[float, float]:
+def read_profile(params) -> float:
   try:
     index = int(params.get(PARAM, return_default=True))
   except (TypeError, ValueError):
