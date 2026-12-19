@@ -43,6 +43,7 @@ class SpeedLimitResolver:
     self._latched_lower_limit = 0.
     self._pending_lower_limit = 0.
     self._pending_lower_limit_trigger_distance = 0.
+    self._pending_lower_limit_distance = 0.
 
     self._car_reports = car_shows_limit(CP, CP_SP)
     self._car_hold = CarLimitHold()
@@ -183,6 +184,7 @@ class SpeedLimitResolver:
       self._latched_lower_limit = 0.
       self._pending_lower_limit = 0.
       self._pending_lower_limit_trigger_distance = 0.
+      self._pending_lower_limit_distance = 0.
       return
 
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
@@ -201,36 +203,54 @@ class SpeedLimitResolver:
     self.distance_solutions[SpeedLimitSource.map] = 0.
 
     # The map's current limit catching up confirms that the transition happened.
-    # Until then, retain the selected lower limit even if the 1 Hz ahead-distance
-    # estimate jitters upward or the ahead field briefly drops out.
-    if self._latched_lower_limit > 0.:
-      if speed_limit > 0. and speed_limit <= self._latched_lower_limit + 0.1:
-        self._latched_lower_limit = 0.
-        self._pending_lower_limit = 0.
-        self._pending_lower_limit_trigger_distance = 0.
-      elif next_speed_limit > 0. and next_speed_limit < self._latched_lower_limit:
-        self._latched_lower_limit = next_speed_limit
+    # Until then, retain the selected lower limit even if the ahead field briefly drops out.
+    if self._latched_lower_limit > 0. and speed_limit > 0. and speed_limit <= self._latched_lower_limit + 0.1:
+      self._latched_lower_limit = 0.
+      self._pending_lower_limit = 0.
+      self._pending_lower_limit_trigger_distance = 0.
+      self._pending_lower_limit_distance = 0.
 
     v_start = max(self.v_ego, speed_limit)
     is_lower_limit_ahead = (0. < next_speed_limit < v_start and
                             (speed_limit <= 0. or next_speed_limit < speed_limit))
+
     if self._latched_lower_limit > 0.:
-      self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
-      self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
-    elif is_lower_limit_ahead:
-      # Calculate the trigger distance once for this upcoming limit. Keep it
-      # fixed while approaching; only the remaining map distance keeps changing.
-      if self._pending_lower_limit != next_speed_limit:
+      # A newly reported, even-lower limit supersedes the currently latched target.
+      if is_lower_limit_ahead and next_speed_limit < self._latched_lower_limit:
+        self._latched_lower_limit = next_speed_limit
         self._pending_lower_limit = next_speed_limit
         self._pending_lower_limit_trigger_distance = self._get_lower_limit_lookahead_distance(next_speed_limit)
+        self._pending_lower_limit_distance = distance_to_speed_limit_ahead
+      elif next_speed_limit > 0. and next_speed_limit == self._pending_lower_limit:
+        self._pending_lower_limit_distance = distance_to_speed_limit_ahead
+      else:
+        # Keep a live estimate through brief speedLimitAhead validity gaps.
+        self._pending_lower_limit_distance = max(0., self._pending_lower_limit_distance - self.v_ego * DT_MDL)
 
-      if distance_to_speed_limit_ahead <= self._pending_lower_limit_trigger_distance:
-        self._latched_lower_limit = next_speed_limit
-        self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
-        self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
-    elif next_speed_limit > 0.:
-      self._pending_lower_limit = 0.
-      self._pending_lower_limit_trigger_distance = 0.
+      self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
+      self.distance_solutions[SpeedLimitSource.map] = self._pending_lower_limit_distance
+
+    else:
+      if is_lower_limit_ahead:
+        # Freeze the profile-derived trigger distance for this upcoming limit.
+        if self._pending_lower_limit != next_speed_limit:
+          self._pending_lower_limit = next_speed_limit
+          self._pending_lower_limit_trigger_distance = self._get_lower_limit_lookahead_distance(next_speed_limit)
+        self._pending_lower_limit_distance = distance_to_speed_limit_ahead
+      elif self._pending_lower_limit > 0. and next_speed_limit <= 0.:
+        # The ahead value can disappear for a few map updates. Continue counting
+        # down from the last valid distance instead of losing the trigger.
+        self._pending_lower_limit_distance = max(0., self._pending_lower_limit_distance - self.v_ego * DT_MDL)
+      elif next_speed_limit > 0.:
+        self._pending_lower_limit = 0.
+        self._pending_lower_limit_trigger_distance = 0.
+        self._pending_lower_limit_distance = 0.
+
+      # Evaluate the pending trigger even while speedLimitAheadValid is briefly false.
+      if self._pending_lower_limit > 0. and self._pending_lower_limit_distance <= self._pending_lower_limit_trigger_distance:
+        self._latched_lower_limit = self._pending_lower_limit
+        self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
+        self.distance_solutions[SpeedLimitSource.map] = self._pending_lower_limit_distance
 
     # Preserve the existing higher-limit lookahead behavior unchanged.
     if self._latched_lower_limit <= 0. and not is_lower_limit_ahead and next_speed_limit > speed_limit and 0 < self.lookahead_higher and distance_to_speed_limit_ahead <= self.lookahead_higher * v_start:

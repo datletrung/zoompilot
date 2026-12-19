@@ -58,8 +58,9 @@ class AutoSource:
     self._past_change = 0.
 
   def pick(self, car: float, map_limit: float, map_distance: float, v_ego: float):
-    # map_distance > 0 means the map solution is a lower limit ahead the car has not reached yet
-    if map_limit > 0. and map_distance > 0. and (car <= 0. or map_limit < car):
+    # A lower map solution remains authoritative at the transition point too:
+    # distance can be exactly zero after the resolver has latched the limit.
+    if map_limit > 0. and (car <= 0. or map_limit < car) and (map_distance > 0. or self._lookahead_car is None or car <= 0.):
       self._lookahead_car = car
       self._past_change = 0.
       return SpeedLimitSource.map
