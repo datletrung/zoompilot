@@ -1,7 +1,22 @@
+zoompilot v2026.12.19
+=====================
+* Mazda alpha longitudinal, Radar Active
+  * Fewer cruise faults, including the radar dropping cruise on PW67 PCMs.
+  * Tapping the gas at a stop no longer creeps toward the car ahead. It brakes right away.
+  * A stopped car stays stopped if openpilot disengages while the radar is still in ACC.
+  * One bus error no longer pauses Radar Active.
+  * Radar Active verified on PYKB PCMs.
+  * Radar Active calibrates fresh every drive on SHBT, SH07 and SH08 PCMs (2.2 diesel), since they move their timing each start.
+* Mazda alpha longitudinal: dash bars 2 and 3 are both standard personality now, 4 is relaxed.
+* Mazda angle steering EPS firmware (experimental)
+  * Flashes angle EPS V5.2: holds lane center better at highway speeds.
+  * Fewer false "not steering" alerts.
+* Cloud: drive list shows your local time and counts bookmarks.
+
 zoompilot v2026.12.17
 =====================
 * Mazda alpha longitudinal
-  * Added calibration for Radar Active to settle cruise faults across PCMs. Runs at a stop on your first three drives (wait for it to finish before pulling away).
+  * Added calibration for Radar Active to settle cruise faults across PCMs. Only required on the first drive after install.
   * PX2H, PX2D and PW8G PCMs need no calibration.
   * Radar Race Test added to Developer Settings. Results are sent to me to confirm radar support for all Mazdas.
 * Mazda angle steering EPS firmware (experimental)
