@@ -1223,7 +1223,7 @@
                   "key": "SpeedLimitSlowdownProfile",
                   "widget": "multiple_button",
                   "title": "Speed Limit Slowdown",
-                  "description": "Choose how early to begin slowing for a lower map speed limit and the maximum deceleration.",
+                  "description": "Profile deceleration determines when slowdown begins; braking is continuously adjusted to reach the new speed limit.",
                   "options": [
                     {
                       "value": 0,
