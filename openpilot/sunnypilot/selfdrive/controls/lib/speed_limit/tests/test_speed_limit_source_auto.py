@@ -103,6 +103,9 @@ class TestResolverLookahead:
     }
     sm = MagicMock()
     sm.__getitem__.side_effect = feeds.__getitem__
+    now = time.monotonic()
+    sm.recv_time = {'gpsLocation': now, 'liveMapDataSP': now}
+    sm.valid = {'gpsLocation': True, 'liveMapDataSP': True}
     resolver = SpeedLimitResolver()
     resolver._gps_location_service = 'gpsLocation'
     resolver.policy = policy

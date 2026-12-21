@@ -52,7 +52,9 @@ def setup_sm_mock(mocker):
     'liveMapDataSP': live_map_data,
     'carStateSP': car_state_sp,
   }[key]
-  sm_mock.recv_time = {'gpsLocation': time.monotonic(), 'liveMapDataSP': time.monotonic()}
+  now = time.monotonic()
+  sm_mock.recv_time = {'gpsLocation': now, 'liveMapDataSP': now}
+  sm_mock.valid = {'gpsLocation': True, 'liveMapDataSP': True}
   return sm_mock
 
 
@@ -148,20 +150,148 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
 
+  def test_invalid_map_data_uses_odometry_until_the_cached_data_expires(self, resolver_class, mocker):
+    now = [1000.]
+    mocker.patch(
+      "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver.time.monotonic",
+      side_effect=lambda: now[0],
+    )
+
+    resolver = resolver_class()
+    resolver.policy = Policy.map_data_only
+    resolver.slowdown_decel = -0.8
+    sm_mock = setup_sm_mock(mocker)
+    live_map_data = sm_mock['liveMapDataSP']
+    live_map_data.speedLimit = 80 * CV.KPH_TO_MS
+    live_map_data.speedLimitAhead = 50 * CV.KPH_TO_MS
+    live_map_data.speedLimitAheadValid = True
+    live_map_data.speedLimitAheadDistance = 350.
+    sm_mock.recv_time = {'gpsLocation': now[0], 'liveMapDataSP': now[0]}
+    sm_mock.valid = {'gpsLocation': True, 'liveMapDataSP': True}
+
+    resolver.update(25., sm_mock)
+    self.assertAlmostEqual(resolver._pending_lower_limit_distance, 350., delta=0.1)
+    self.assertEqual(resolver._latched_lower_limit, 0.)
+
+    # mapd continues publishing, but its validity flag is false while it holds
+    # the previous GPS position. The resolver must not refresh the frozen 350 m.
+    sm_mock.valid['liveMapDataSP'] = False
+    for _ in range(4):
+      now[0] += 1.
+      sm_mock.recv_time['gpsLocation'] = now[0]
+      sm_mock.recv_time['liveMapDataSP'] = now[0]
+      resolver.update(25., sm_mock)
+
+    self.assertAlmostEqual(resolver._pending_lower_limit_distance, 250., delta=0.1)
+    self.assertAlmostEqual(resolver.speed_limit, 50 * CV.KPH_TO_MS, places=5)
+    self.assertEqual(resolver.source, SpeedLimitSource.map)
+
+
+  def test_gps_service_gap_keeps_ahead_limit_while_map_data_messages_continue(self, resolver_class, mocker):
+    now = [4000.]
+    mocker.patch(
+      "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver.time.monotonic",
+      side_effect=lambda: now[0],
+    )
+
+    resolver = resolver_class()
+    resolver.policy = Policy.map_data_only
+    resolver.slowdown_decel = -0.8
+    sm_mock = setup_sm_mock(mocker)
+    live_map_data = sm_mock['liveMapDataSP']
+    live_map_data.speedLimit = 80 * CV.KPH_TO_MS
+    live_map_data.speedLimitAhead = 50 * CV.KPH_TO_MS
+    live_map_data.speedLimitAheadValid = True
+    live_map_data.speedLimitAheadDistance = 350.
+    sm_mock.recv_time = {'gpsLocation': now[0], 'liveMapDataSP': now[0]}
+    sm_mock.valid = {'gpsLocation': True, 'liveMapDataSP': True}
+
+    resolver.update(25., sm_mock)
+
+    # GPS service is lost, but mapd keeps publishing at 1 Hz. Do not trust
+    # its frozen position or reset the pending limit immediately.
+    sm_mock.valid['gpsLocation'] = False
+    for _ in range(4):
+      now[0] += 1.
+      sm_mock.recv_time['liveMapDataSP'] = now[0]
+      resolver.update(25., sm_mock)
+
+    self.assertAlmostEqual(resolver._pending_lower_limit_distance, 250., delta=0.1)
+    self.assertAlmostEqual(resolver.speed_limit, 50 * CV.KPH_TO_MS, places=5)
+    self.assertEqual(resolver.source, SpeedLimitSource.map)
+
+
+  def test_pending_distance_integrates_speed_between_map_updates(self, resolver_class, mocker):
+    now = [3000.]
+    mocker.patch(
+      "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver.time.monotonic",
+      side_effect=lambda: now[0],
+    )
+
+    resolver = resolver_class()
+    resolver.policy = Policy.map_data_only
+    sm_mock = setup_sm_mock(mocker)
+    live_map_data = sm_mock['liveMapDataSP']
+    live_map_data.speedLimit = 80 * CV.KPH_TO_MS
+    live_map_data.speedLimitAhead = 50 * CV.KPH_TO_MS
+    live_map_data.speedLimitAheadValid = True
+    live_map_data.speedLimitAheadDistance = 350.
+    sm_mock.recv_time = {'gpsLocation': now[0], 'liveMapDataSP': now[0]}
+    sm_mock.valid = {'gpsLocation': True, 'liveMapDataSP': True}
+
+    resolver.update(25., sm_mock)
+    now[0] += 2.
+    sm_mock.recv_time['gpsLocation'] = now[0]
+    # No new map message: integrate the average of the old and new vehicle speeds.
+    resolver.update(20., sm_mock)
+
+    self.assertAlmostEqual(resolver._pending_lower_limit_distance, 305., delta=0.1)
+
+  def test_invalid_map_data_expires_after_the_stale_hold_window(self, resolver_class, mocker):
+    now = [2000.]
+    mocker.patch(
+      "openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver.time.monotonic",
+      side_effect=lambda: now[0],
+    )
+
+    resolver = resolver_class()
+    resolver.policy = Policy.map_data_only
+    sm_mock = setup_sm_mock(mocker)
+    live_map_data = sm_mock['liveMapDataSP']
+    live_map_data.speedLimit = 80 * CV.KPH_TO_MS
+    live_map_data.speedLimitAhead = 50 * CV.KPH_TO_MS
+    live_map_data.speedLimitAheadValid = True
+    live_map_data.speedLimitAheadDistance = 350.
+    sm_mock.recv_time = {'gpsLocation': now[0], 'liveMapDataSP': now[0]}
+    sm_mock.valid = {'gpsLocation': True, 'liveMapDataSP': True}
+    resolver.update(25., sm_mock)
+
+    now[0] += LIMIT_MAX_MAP_DATA_AGE + 1.
+    sm_mock.valid['liveMapDataSP'] = False
+    sm_mock.recv_time['gpsLocation'] = now[0]
+    sm_mock.recv_time['liveMapDataSP'] = now[0]
+    resolver.update(25., sm_mock)
+
+    self.assertEqual(resolver.limit_solutions[SpeedLimitSource.map], 0.)
+    self.assertEqual(resolver._pending_lower_limit, 0.)
+    self.assertEqual(resolver._latched_lower_limit, 0.)
+
+
   @parameterized.expand([
     (80., 300., 0., 80., 0.),  # beyond the calculated braking distance: still the current limit
-    (80., 130., 0., 50., 130.),  # 80 -> 50 km/h needs about 125 m at the Normal profile decel
-    (80., 120., 0., 80., 0.),  # just inside that calculated braking distance: do not activate yet
-    (100., 250., 0., 50., 250.),  # higher current speed requires a longer lookahead
+    (80., 180., 0., 50., 180.),  # 80 -> 50 km/h needs about 188 m at the Normal profile decel
+    (80., 190., 0., 80., 0.),  # just outside that calculated braking distance: do not activate yet
+    (100., 370., 0., 50., 370.),  # higher current speed requires a longer lookahead
     (100., 200., 0., 80., 0.),  # fixed profile distance alone must not activate too late
     (80., 50., 0., 50., 50.),  # within the lookahead: lower limit ahead, with its distance
     (80., 50., 1., 50., 50. - 80 * CV.KPH_TO_MS),  # less the distance driven since the map data was received
-    (45., 50., 0., 50., 50.),  # already slower than the limit ahead: profile minimum lookahead still applies
-    (45., 300., 0., 80., 0.),  # beyond the profile minimum lookahead
+    (45., 50., 0., 80., 0.),  # already below upcoming limit: no braking lookahead is needed
+    (45., 300., 0., 80., 0.),  # already below the upcoming limit: no deceleration required
   ], names=["v_kph", "ahead_distance", "map_data_age", "limit_kph", "distance"])
   def test_map_data_lower_limit_ahead(self, resolver_class, v_kph, ahead_distance, map_data_age, limit_kph, distance, mocker):
     resolver = resolver_class()
     resolver.policy = Policy.map_data_only
+    resolver.slowdown_decel = -0.8
     sm_mock = setup_sm_mock(mocker)
     live_map_data = sm_mock['liveMapDataSP']
     live_map_data.speedLimit = 80 * CV.KPH_TO_MS
