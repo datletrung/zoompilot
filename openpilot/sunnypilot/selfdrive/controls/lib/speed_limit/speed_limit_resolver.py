@@ -12,6 +12,7 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.slowdown_profile import read_profile
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, MAP_LOOKAHEAD_MAX
@@ -44,6 +45,19 @@ class SpeedLimitResolver:
     self._pending_lower_limit = 0.
     self._pending_lower_limit_trigger_distance = 0.
     self._pending_lower_limit_distance = 0.
+
+    # Keep the last usable map solution through short GPS/map-data gaps. The
+    # map's validity flag is authoritative: mapd publishes invalid messages
+    # while it is holding its last GPS position.
+    self._last_valid_map_data_time: float | None = None
+    self._last_valid_map_speed_limit = 0.
+    self._last_map_data_recv_time: float | None = None
+    self._map_data_stale = False
+
+    # Integrate vehicle motion between valid map updates so a frozen GPS
+    # position cannot freeze the distance to an upcoming speed-limit change.
+    self._last_odometry_time: float | None = None
+    self._last_odometry_speed = 0.
 
     self._car_reports = car_shows_limit(CP, CP_SP)
     self._car_hold = CarLimitHold()
@@ -82,6 +96,7 @@ class SpeedLimitResolver:
     self.tier_offsets = self._read_tier_offsets()
     self.lookahead_higher = self._read_map_lookahead()
 
+    self.v_ego = 0.
     self.speed_limit = 0.
     self.speed_limit_last = 0.
     self.speed_limit_final = 0.
@@ -175,28 +190,103 @@ class SpeedLimitResolver:
     self._reset_limit_sources(SpeedLimitSource.map)
     self._process_map_data(sm)
 
+  def _advance_pending_lower_limit_distance(self, now: float) -> None:
+    """Count down a pending transition using measured vehicle motion, not the GPS fix."""
+    if self._last_odometry_time is not None and self._pending_lower_limit > 0.:
+      dt = max(0., now - self._last_odometry_time)
+      average_speed = (max(0., self._last_odometry_speed) + max(0., self.v_ego)) * 0.5
+      self._pending_lower_limit_distance = max(0., self._pending_lower_limit_distance - average_speed * dt)
+
+    self._last_odometry_time = now
+    self._last_odometry_speed = max(0., self.v_ego)
+
+  def _reset_map_data_state(self) -> None:
+    self._latched_lower_limit = 0.
+    self._pending_lower_limit = 0.
+    self._pending_lower_limit_trigger_distance = 0.
+    self._pending_lower_limit_distance = 0.
+    self._last_valid_map_data_time = None
+    self._last_valid_map_speed_limit = 0.
+    self._last_map_data_recv_time = None
+
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
     map_data = sm['liveMapDataSP']
+    now = time.monotonic()
+    self._advance_pending_lower_limit_distance(now)
 
-    # recv_time is on the time.monotonic() clock; the fix's unixTimestampMillis is Unix time
-    gps_fix_age = time.monotonic() - sm.recv_time[self._gps_location_service]
-    if gps_fix_age > LIMIT_MAX_MAP_DATA_AGE:
-      self._latched_lower_limit = 0.
-      self._pending_lower_limit = 0.
-      self._pending_lower_limit_trigger_distance = 0.
-      self._pending_lower_limit_distance = 0.
+    # recv_time uses the monotonic clock. liveMapDataSP.valid is set by mapd
+    # from gpsLocationSP.gpsOK, so it catches a fresh message carrying a stale
+    # position just as importantly as a message that stopped arriving.
+    map_data_recv_time = sm.recv_time['liveMapDataSP']
+    gps_recv_time = sm.recv_time[self._gps_location_service]
+    map_data_age = max(0., now - map_data_recv_time)
+    gps_fix_age = max(0., now - gps_recv_time)
+    map_data_valid = bool(sm.valid.get('liveMapDataSP', True))
+    gps_service_valid = bool(sm.valid.get(self._gps_location_service, True))
+
+    if (not map_data_valid or not gps_service_valid or
+        map_data_age > LIMIT_MAX_MAP_DATA_AGE or gps_fix_age > LIMIT_MAX_MAP_DATA_AGE):
+      if not self._map_data_stale:
+        cloudlog.debug(
+          f"Speed limit map data invalid: map_valid={map_data_valid}, gps_valid={gps_service_valid}, "
+          + f"map_age={map_data_age:.1f}s, gps_age={gps_fix_age:.1f}s, "
+          + f"map_limit={(map_data.speedLimit if map_data.speedLimitValid else 0.):.2f}m/s, "
+          + f"ahead_limit={(map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.):.2f}m/s, "
+          + f"ahead_distance={map_data.speedLimitAheadDistance:.1f}m, "
+          + f"pending_limit={self._pending_lower_limit:.2f}m/s, "
+          + f"pending_distance={self._pending_lower_limit_distance:.1f}m"
+        )
+      self._map_data_stale = True
+
+      # Keep a cached map solution only for the same bounded period as before.
+      # During that grace period, odometry continues advancing the last known
+      # upcoming transition; after it expires, discard the stale map solution.
+      if (self._last_valid_map_data_time is None or
+          now - self._last_valid_map_data_time > LIMIT_MAX_MAP_DATA_AGE):
+        self._reset_map_data_state()
+        return
+
+      self.limit_solutions[SpeedLimitSource.map] = self._last_valid_map_speed_limit
+      self.distance_solutions[SpeedLimitSource.map] = 0.
+      if (self._pending_lower_limit > 0. and self._latched_lower_limit <= 0. and
+          self._pending_lower_limit_distance <= self._pending_lower_limit_trigger_distance):
+        self._latched_lower_limit = self._pending_lower_limit
+        cloudlog.debug(
+          "Speed limit lookahead activated during map-data gap: "
+          + f"limit={self._latched_lower_limit:.2f}m/s, "
+          + f"remaining_distance={self._pending_lower_limit_distance:.1f}m"
+        )
+
+      if self._latched_lower_limit > 0.:
+        self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
+        self.distance_solutions[SpeedLimitSource.map] = self._pending_lower_limit_distance
       return
 
+    if self._map_data_stale:
+      cloudlog.debug("Speed limit map data recovered; using fresh map position again")
+    self._map_data_stale = False
+    map_data_updated = (
+      self._last_map_data_recv_time is None or map_data_recv_time > self._last_map_data_recv_time
+    )
+    if map_data_updated:
+      self._last_map_data_recv_time = map_data_recv_time
+    self._last_valid_map_data_time = map_data_recv_time
+
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
+    self._last_valid_map_speed_limit = speed_limit
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
-    self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
+    self._calculate_map_data_limits(sm, speed_limit, next_speed_limit, map_data_updated)
 
-  def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
+  def _calculate_map_data_limits(
+    self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float, map_data_updated: bool,
+  ) -> None:
     map_data = sm['liveMapDataSP']
 
-    # speedLimitAheadDistance was measured when mapd sent it (1 Hz)
-    distance_since_map_data = self.v_ego * (time.monotonic() - sm.recv_time['liveMapDataSP'])
+    # speedLimitAheadDistance is a GPS snapshot from mapd (1 Hz). Correct its
+    # receive age once, then integrate vehicle motion until the next valid
+    # map message instead of repeatedly recomputing from a frozen GPS fix.
+    distance_since_map_data = self.v_ego * max(0., time.monotonic() - sm.recv_time['liveMapDataSP'])
     distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_map_data)
 
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
@@ -216,44 +306,49 @@ class SpeedLimitResolver:
 
     if self._latched_lower_limit > 0.:
       # A newly reported, even-lower limit supersedes the currently latched target.
-      if is_lower_limit_ahead and next_speed_limit < self._latched_lower_limit:
+      if map_data_updated and is_lower_limit_ahead and next_speed_limit < self._latched_lower_limit:
         self._latched_lower_limit = next_speed_limit
         self._pending_lower_limit = next_speed_limit
         self._pending_lower_limit_trigger_distance = self._get_lower_limit_lookahead_distance(next_speed_limit)
         self._pending_lower_limit_distance = distance_to_speed_limit_ahead
-      elif next_speed_limit > 0. and next_speed_limit == self._pending_lower_limit:
+      elif map_data_updated and next_speed_limit > 0. and next_speed_limit == self._pending_lower_limit:
         self._pending_lower_limit_distance = distance_to_speed_limit_ahead
-      else:
-        # Keep a live estimate through brief speedLimitAhead validity gaps.
-        self._pending_lower_limit_distance = max(0., self._pending_lower_limit_distance - self.v_ego * DT_MDL)
 
       self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
       self.distance_solutions[SpeedLimitSource.map] = self._pending_lower_limit_distance
 
     else:
-      if is_lower_limit_ahead:
-        # Freeze the profile-derived trigger distance for this upcoming limit.
-        if self._pending_lower_limit != next_speed_limit:
-          self._pending_lower_limit = next_speed_limit
-          self._pending_lower_limit_trigger_distance = self._get_lower_limit_lookahead_distance(next_speed_limit)
-        self._pending_lower_limit_distance = distance_to_speed_limit_ahead
-      elif self._pending_lower_limit > 0. and next_speed_limit <= 0.:
-        # The ahead value can disappear for a few map updates. Continue counting
-        # down from the last valid distance instead of losing the trigger.
-        self._pending_lower_limit_distance = max(0., self._pending_lower_limit_distance - self.v_ego * DT_MDL)
-      elif next_speed_limit > 0.:
-        self._pending_lower_limit = 0.
-        self._pending_lower_limit_trigger_distance = 0.
-        self._pending_lower_limit_distance = 0.
+      if map_data_updated:
+        if is_lower_limit_ahead:
+          # Freeze the profile-derived trigger distance for this upcoming limit.
+          if self._pending_lower_limit != next_speed_limit:
+            self._pending_lower_limit = next_speed_limit
+            self._pending_lower_limit_trigger_distance = self._get_lower_limit_lookahead_distance(next_speed_limit)
+          self._pending_lower_limit_distance = distance_to_speed_limit_ahead
+        elif next_speed_limit > 0.:
+          self._pending_lower_limit = 0.
+          self._pending_lower_limit_trigger_distance = 0.
+          self._pending_lower_limit_distance = 0.
 
       # Evaluate the pending trigger even while speedLimitAheadValid is briefly false.
       if self._pending_lower_limit > 0. and self._pending_lower_limit_distance <= self._pending_lower_limit_trigger_distance:
         self._latched_lower_limit = self._pending_lower_limit
+        cloudlog.debug(
+          f"Speed limit lookahead activated: limit={self._latched_lower_limit:.2f}m/s, "
+          + f"remaining_distance={self._pending_lower_limit_distance:.1f}m, "
+          + f"trigger_distance={self._pending_lower_limit_trigger_distance:.1f}m"
+        )
         self.limit_solutions[SpeedLimitSource.map] = self._latched_lower_limit
         self.distance_solutions[SpeedLimitSource.map] = self._pending_lower_limit_distance
 
     # Preserve the existing higher-limit lookahead behavior unchanged.
-    if self._latched_lower_limit <= 0. and not is_lower_limit_ahead and next_speed_limit > speed_limit and 0 < self.lookahead_higher and distance_to_speed_limit_ahead <= self.lookahead_higher * v_start:
+    if (
+      self._latched_lower_limit <= 0.
+      and not is_lower_limit_ahead
+      and next_speed_limit > speed_limit
+      and 0 < self.lookahead_higher
+      and distance_to_speed_limit_ahead <= self.lookahead_higher * v_start
+    ):
       self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
       self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
 
