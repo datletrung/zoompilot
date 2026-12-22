@@ -147,11 +147,19 @@ class LongitudinalPlannerSP:
     return self.output_v_target, self.output_a_target
 
   def update_cruise_accel(self, a_cruise: float) -> float:
-    """Upstream caps the cruise candidate at A_CRUISE_MIN, gentle for a set-speed drop, and SLA
-    coasts down to a lower limit the same way. SCC brakes for a curve through the same candidate by
-    lowering v_cruise, planned on its own budget: while it is the target, rebuild the candidate from
-    it with that budget as the floor. Its a_target is not a plan to take (the map passes a_ego through).
-    Positive accel is released faster than brake is built, and never past one cruise step below zero."""
+    """Upstream caps the cruise candidate at A_CRUISE_MIN, gentle for a set-speed drop. While SLA
+    adapts, its deceleration request is blended through the cruise candidate with the normal cruise
+    floor and release ramp. SCC brakes for a curve through the same candidate by lowering v_cruise,
+    planned on its own budget: while it is the target, rebuild the candidate from it with that budget
+    as the floor. Its a_target is not a plan to take (the map passes a_ego through). Positive accel
+    is released faster than brake is built, and never past one cruise step below zero."""
+    if (self.source == LongitudinalPlanSource.speedLimitAssist and self.openpilot_longitudinal
+        and self.sla is self.sla_machine
+        and self.sla.state == custom.LongitudinalPlanSP.SpeedLimit.AssistState.adapting):
+      j = op_long_cruise_jerk(self.v_ego) * DT_MDL
+      a_req = max(self.sla.get_adapting_state_target_acceleration(), -OP_LONG_A_BUDGET)
+      return min(a_cruise, max(a_req, self.a_cruise_prev - j))
+
     if self.source not in SCC_SOURCES:
       return a_cruise
     j = op_long_cruise_jerk(self.v_ego) * DT_MDL
@@ -255,5 +263,7 @@ class LongitudinalPlannerSP:
     self.e2e_set_speed.fill(zoompilot.e2eSetSpeed)
     # zoompilot's vision planner only; 0 tells the ICBM servo there is no lookahead
     zoompilot.sccVAheadMin = float(getattr(self.scc.vision, 'v_ahead_min', 0.))
+
+    pm.send('longitudinalPlanSP', plan_sp_send)
 
     pm.send('longitudinalPlanSP', plan_sp_send)
