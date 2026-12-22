@@ -295,7 +295,6 @@ class LongitudinalPlannerSP:
     # zoompilot's vision planner only; 0 tells the ICBM servo there is no lookahead
     zoompilot.sccVAheadMin = float(getattr(self.scc.vision, 'v_ahead_min', 0.))
 
-    pm.send('longitudinalPlanSP', plan_sp_send)
     zoompilot.stockGapTFollow = float(self.stock_gap.t_follow or 0.)
     zoompilot.stockGapRoom = float(self.stock_gap.room)
     zoompilot.radarStopRoom = float(self.radar_stop.bonus[0])
