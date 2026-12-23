@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import os
@@ -92,6 +93,7 @@ MAX_ROAD_WIDTH_SCALE = 0.45
 MAX_ROAD_DISTANCE = 100.0
 
 TILE_CACHE_SIZE = 16
+STOP_FEATURE_CACHE_SIZE = 128
 
 BACKGROUND = 14
 CASING_COLOR = 255
@@ -643,6 +645,11 @@ class LocalMapRenderer:
     self.schema = capnp.load(str(schema_path))
 
     self.cache = OrderedDict()
+    # Stop-feature lookups have a different access pattern from road raster
+    # builds. Keep their cache independent so background LOD rebuilds cannot
+    # evict nearby signals/stop lines every time they load a wider tile window.
+    self._stop_feature_cache = OrderedDict()
+    self._stop_target_key = None
     self._tile_lock = threading.Lock()
 
     # LOD raster layers and their background rebuild state.
@@ -738,9 +745,14 @@ class LocalMapRenderer:
     key = (south, west)
 
     with self._tile_lock:
-      if key in self.cache:
+      if key in self.cache and key in self._stop_feature_cache:
         self.cache.move_to_end(key)
+        self._stop_feature_cache.move_to_end(key)
         return self.cache[key]
+
+      # The road-tile LRU and stop-feature LRU are intentionally independent.
+      # A road tile can still be cached after its stop features have been
+      # evicted; in that case reload the tile so the feature cache is restored.
 
       path = self._tile_path(south, west)
       if not path.is_file():
@@ -750,10 +762,20 @@ class LocalMapRenderer:
         data = path.read_bytes()
         offline = self.schema.Offline.from_bytes_packed(data)
         records = []
+        stop_features = []
 
         for way in offline.ways:
           if len(way.nodes) < 2:
             continue
+
+          metadata_text = str(way.metadata) if way.metadata else ""
+          tags = {}
+          if metadata_text:
+            try:
+              metadata = json.loads(metadata_text)
+              tags = metadata.get("tags", {})
+            except (TypeError, ValueError, AttributeError):
+              tags = {}
 
           coordinates = np.asarray(
             [(node.longitude, node.latitude) for node in way.nodes],
@@ -768,6 +790,16 @@ class LocalMapRenderer:
             or np.any(coordinates[:, 1] > 90)
           ):
             continue
+
+          if tags.get("road_marking") == "stop_line":
+            line_coordinates = coordinates.tolist()
+            stop_features.append({
+              "kind": "stop_line",
+              "id": int(way.id),
+              "longitude": float(np.mean(coordinates[:, 0])),
+              "latitude": float(np.mean(coordinates[:, 1])),
+              "coordinates": line_coordinates,
+            })
 
           mercator_points = _mercator(coordinates)
           if not np.isfinite(mercator_points).all():
@@ -787,7 +819,31 @@ class LocalMapRenderer:
             mercator_points, lod_medium, lod_far, road_class, geometry_key,
           ))
 
+        for node in offline.nodes:
+          try:
+            tags = json.loads(str(node.tags)) if node.tags else {}
+          except (TypeError, ValueError):
+            continue
+          kind = tags.get("highway")
+          if kind not in ("traffic_signals", "stop", "give_way", "crossing"):
+            if tags.get("railway") != "level_crossing":
+              continue
+            kind = "level_crossing"
+          node_longitude = float(node.longitude)
+          node_latitude = float(node.latitude)
+          stop_features.append({
+            "kind": kind,
+            "id": int(node.id),
+            "longitude": node_longitude,
+            "latitude": node_latitude,
+            "coordinates": [(node_longitude, node_latitude)],
+          })
+
         tile = self._tile_from_records(records)
+        self._stop_feature_cache[key] = stop_features
+        self._stop_feature_cache.move_to_end(key)
+        while len(self._stop_feature_cache) > STOP_FEATURE_CACHE_SIZE:
+          self._stop_feature_cache.popitem(last=False)
 
       except Exception as exc:
         raise RuntimeError(f"Failed to decode map tile {path}: {exc}") from exc
@@ -797,6 +853,207 @@ class LocalMapRenderer:
       while len(self.cache) > TILE_CACHE_SIZE:
         self.cache.popitem(last=False)
       return tile
+
+  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0):
+    """Return nearby OSM stop lines and traffic-control nodes in the vehicle frame.
+
+    This is a data-only query; it does not create a stop request. Longitudinal
+    control still requires the model to predict a stop before OSM can corroborate it.
+    """
+    longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
+    max_distance_m = max(0.0, float(max_distance_m))
+    angle = math.radians(bearing)
+    sin_bearing, cos_bearing = math.sin(angle), math.cos(angle)
+    found = {}
+
+    for south, west in self._window_tile_indices(longitude, latitude, max_distance_m):
+      self._load_tile(south, west)
+      key = (round(south, 6), round(west, 6))
+      # Snapshot under the same lock used by tile loaders. Background layer
+      # workers may populate/evict feature-cache entries concurrently.
+      with self._tile_lock:
+        features = tuple(self._stop_feature_cache.get(key, ()))
+        if key in self._stop_feature_cache:
+          self._stop_feature_cache.move_to_end(key)
+      for feature in features:
+        en = _geo_to_local(feature["longitude"], feature["latitude"], longitude, latitude)
+        forward = float(en[0] * sin_bearing + en[1] * cos_bearing)
+        lateral = float(en[0] * cos_bearing - en[1] * sin_bearing)
+        if not (-5.0 <= forward <= max_distance_m and abs(lateral) <= 20.0):
+          continue
+        item = dict(feature)
+        item.pop("coordinates", None)
+        item["distance_m"] = forward
+        item["lateral_m"] = lateral
+        found[(item["kind"], item["id"])] = item
+
+    return sorted(found.values(), key=lambda item: item["distance_m"])[:32]
+
+
+  def update_vehicle_position(self, longitude, latitude, bearing, speed_mps=None,
+                              gps_timestamp_ms=None):
+    """Advance the shared GPS estimator and return its present-time vehicle pose.
+
+    Call once per mapsd cycle and pass the returned state to render() so the
+    map and stop-line distance use the exact same latency-corrected position.
+    """
+    (
+      predicted_longitude,
+      predicted_latitude,
+      current_speed,
+      pitch_degrees,
+      zoom,
+    ) = self._update_speed_and_pitch(
+      longitude,
+      latitude,
+      bearing,
+      speed_mps,
+      gps_timestamp_ms,
+    )
+
+    pose_bearing = float(bearing) if bearing is not None else 0.0
+    if current_speed >= 1.5:
+      pose_bearing = math.degrees(math.atan2(
+        float(self._velocity_en[0]), float(self._velocity_en[1]),
+      )) % 360.0
+
+    return {
+      "longitude": float(predicted_longitude),
+      "latitude": float(predicted_latitude),
+      "bearing": float(pose_bearing),
+      "speed_mps": float(current_speed),
+      "pitch_degrees": float(pitch_degrees),
+      "zoom": float(zoom),
+    }
+
+  def get_stop_line_distance(self, longitude, latitude, bearing,
+                             max_distance_m=250.0):
+    """Measure signed along-heading distance to the next mapped stop line.
+
+    Real road_marking=stop_line ways are intersected as geometry. Traffic
+    signals and stop/give-way signs are fallback targets only, and retain
+    their own kind so the UI does not label their position as a stop line.
+    """
+    longitude = float(longitude)
+    latitude = float(latitude)
+    bearing = float(bearing)
+    max_distance_m = max(0.0, float(max_distance_m))
+
+    angle = math.radians(bearing)
+    direction = np.asarray((math.sin(angle), math.cos(angle)), dtype=np.float64)
+    candidates = {}
+
+    for south, west in self._window_tile_indices(longitude, latitude, max_distance_m):
+      self._load_tile(south, west)
+      tile_key = (round(south, 6), round(west, 6))
+      with self._tile_lock:
+        features = tuple(self._stop_feature_cache.get(tile_key, ()))
+        if tile_key in self._stop_feature_cache:
+          self._stop_feature_cache.move_to_end(tile_key)
+      for feature in features:
+        kind = feature.get("kind")
+        feature_id = int(feature.get("id", 0))
+        key = (kind, feature_id)
+
+        if kind == "stop_line":
+          coordinates = feature.get("coordinates", ())
+          if len(coordinates) < 2:
+            continue
+          points = [
+            _geo_to_local(point[0], point[1], longitude, latitude)
+            for point in coordinates
+          ]
+          for start, end in zip(points, points[1:]):
+            segment = end - start
+            segment_length = float(np.linalg.norm(segment))
+            if segment_length < 1.0:
+              continue
+
+            # A stop line should cross the vehicle's direction of travel,
+            # not run parallel to it along the road.
+            alignment = abs(float(np.dot(segment / segment_length, direction)))
+            if alignment > 0.75:
+              continue
+
+            denominator = (
+              direction[0] * segment[1] - direction[1] * segment[0]
+            )
+            if abs(denominator) < 1e-6:
+              continue
+
+            distance = (
+              start[0] * segment[1] - start[1] * segment[0]
+            ) / denominator
+            fraction = (
+              start[0] * direction[1] - start[1] * direction[0]
+            ) / denominator
+            if not (-25.0 <= distance <= max_distance_m and 0.0 <= fraction <= 1.0):
+              continue
+
+            candidate = {
+              "kind": kind,
+              "id": feature_id,
+              "distance_m": float(distance),
+              "lateral_m": 0.0,
+            }
+            previous = candidates.get(key)
+            if previous is None or abs(distance) < abs(previous["distance_m"]):
+              candidates[key] = candidate
+
+        elif kind in ("traffic_signals", "stop", "give_way"):
+          east_north = _geo_to_local(
+            feature["longitude"], feature["latitude"], longitude, latitude,
+          )
+          distance = float(np.dot(east_north, direction))
+          lateral = float(
+            east_north[0] * direction[1] - east_north[1] * direction[0]
+          )
+          if -25.0 <= distance <= max_distance_m and abs(lateral) <= 12.0:
+            candidates[key] = {
+              "kind": kind,
+              "id": feature_id,
+              "distance_m": distance,
+              "lateral_m": lateral,
+            }
+
+    selected = candidates.get(self._stop_target_key)
+    if selected is not None and selected["distance_m"] >= -20.0:
+      # Keep the same physical target through GPS jitter and until it is
+      # clearly behind the vehicle. Do not jump to another nearby node.
+      pass
+    else:
+      self._stop_target_key = None
+      line_candidates = [
+        item for item in candidates.values()
+        if item["kind"] == "stop_line" and item["distance_m"] >= 0.0
+      ]
+      fallback_candidates = [
+        item for item in candidates.values()
+        if item["kind"] != "stop_line" and item["distance_m"] >= 0.0
+      ]
+      pool = line_candidates if line_candidates else fallback_candidates
+      selected = min(pool, key=lambda item: item["distance_m"]) if pool else None
+      if selected is not None:
+        self._stop_target_key = (selected["kind"], selected["id"])
+
+    if selected is None:
+      return {
+        "valid": False,
+        "state": "unavailable",
+        "timestamp": time.monotonic(),
+      }
+
+    distance = float(selected["distance_m"])
+    state = "passed" if distance < -2.0 else ("at_line" if distance <= 1.0 else "approaching")
+    return {
+      "valid": True,
+      "state": state,
+      "target_kind": selected["kind"],
+      "target_id": selected["id"],
+      "distance_m": distance,
+      "lateral_m": float(selected["lateral_m"]),
+      "timestamp": time.monotonic(),
+    }
 
   @staticmethod
   def _window_tile_indices(longitude, latitude, half_m):
@@ -1594,6 +1851,7 @@ class LocalMapRenderer:
     speed_mps=None,
     gps_timestamp_ms=None,
     route_tracker=None,
+    position_state=None,
   ):
     """Render the map around a latency-corrected GPS position.
 
@@ -1615,27 +1873,34 @@ class LocalMapRenderer:
     """
 
     total_start = time.perf_counter()
-    (
-      predicted_longitude,
-      predicted_latitude,
-      current_speed,
-      pitch_degrees,
-      zoom,
-    ) = self._update_speed_and_pitch(
-      longitude,
-      latitude,
-      bearing,
-      speed_mps,
-      gps_timestamp_ms,
-    )
-
-    render_bearing = float(bearing) if bearing is not None else 0.0
-    if route_tracker is not None:
-      snapped_pose = route_tracker.snap(predicted_longitude, predicted_latitude)
-      if snapped_pose is not None and len(snapped_pose) >= 3:
-        predicted_longitude = float(snapped_pose[0])
-        predicted_latitude = float(snapped_pose[1])
-        render_bearing = float(snapped_pose[2])
+    if position_state is None:
+      (
+        predicted_longitude,
+        predicted_latitude,
+        current_speed,
+        pitch_degrees,
+        zoom,
+      ) = self._update_speed_and_pitch(
+        longitude,
+        latitude,
+        bearing,
+        speed_mps,
+        gps_timestamp_ms,
+      )
+      render_bearing = float(bearing) if bearing is not None else 0.0
+      if route_tracker is not None:
+        snapped_pose = route_tracker.snap(predicted_longitude, predicted_latitude)
+        if snapped_pose is not None and len(snapped_pose) >= 3:
+          predicted_longitude = float(snapped_pose[0])
+          predicted_latitude = float(snapped_pose[1])
+          render_bearing = float(snapped_pose[2])
+    else:
+      predicted_longitude = float(position_state["longitude"])
+      predicted_latitude = float(position_state["latitude"])
+      current_speed = float(position_state["speed_mps"])
+      pitch_degrees = float(position_state["pitch_degrees"])
+      zoom = float(position_state["zoom"])
+      render_bearing = float(position_state["bearing"])
 
     pitch_degrees, zoom = self._apply_turn_anticipation(
       route,

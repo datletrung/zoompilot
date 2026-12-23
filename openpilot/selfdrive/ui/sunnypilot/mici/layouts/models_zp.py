@@ -45,6 +45,10 @@ class ModelOptions:
                              description=tr("With the blinker on below this speed, plans the turn that way.\n" +
                                             "Stops the car picking the wrong turn at a red light."))
 
+    self.red_light_assist = BigParamControlSP(
+      tr("red light assist"), "RedLightAssist",
+      description=tr("Adds earlier, smoother braking when the driving model predicts a stop at a traffic light."))
+
     self.big_smoothing = BigParamControlSP(tr("smooth big model"), "BigModelSmoothing",
                                            description=tr("Gives big models the small models' steering smoothing.\n" +
                                                           "Can calm small side-to-side wiggles on straight roads."))
@@ -60,7 +64,7 @@ class ModelOptions:
                                                 "Positive moves the car left, negative right."))
 
     # between the panel's lane center and jetlink rows; big_smoothing sits after jetlink
-    self.items = [self.lane_turn, self.steer_delay, self.camera_offset]
+    self.items = [self.lane_turn, self.steer_delay, self.camera_offset, self.red_light_assist]
 
   def refresh(self):
     for item in (*self.items, self.big_smoothing):
