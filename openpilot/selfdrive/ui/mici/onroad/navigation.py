@@ -1,10 +1,15 @@
 import itertools
+import json
+import platform
+import time
+
 import numpy as np
 import raylib_nb as rl
 
 from msgq.visionipc import VisionIpcClient
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
@@ -42,6 +47,7 @@ class NavigationPanel(Widget):
     self._eta_label = UnifiedLabel('', 34, FontWeight.BOLD, rl.WHITE, scroll=True)
     self._accent = rl.Color(155, 230, 185, 255)
     self._muted = rl.Color(162, 175, 185, 255)
+    self._mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
 
   def _update_state(self):
     if not self._client.is_connected():
@@ -66,6 +72,37 @@ class NavigationPanel(Widget):
   @property
   def map_ready(self):
     return self._texture is not None and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
+
+  def _get_stop_line_distance(self):
+    """Read a fresh stop-target distance published by mapsd."""
+    try:
+      raw = self._mem_params.get("OsmStopLineDistance")
+      if not raw:
+        return None
+      payload = json.loads(raw)
+      age = time.monotonic() - float(payload.get("timestamp", 0.0))
+      if age < 0.0 or age > 1.0 or not payload.get("valid", False):
+        return None
+      return payload
+    except (TypeError, ValueError, AttributeError):
+      return None
+
+  @staticmethod
+  def _stop_target_label(kind):
+    return {
+      "stop_line": "STOP LINE",
+      "traffic_signals": "TRAFFIC SIGNAL",
+      "stop": "STOP SIGN",
+      "give_way": "GIVE WAY",
+    }.get(kind, "STOP CONTROL")
+
+  @staticmethod
+  def _format_stop_distance(meters):
+    meters = max(0.0, float(meters))
+    if ui_state.is_metric:
+      return f"{round(meters):.0f} m" if meters < 1000.0 else f"{meters / 1000.0:.2f} km"
+    feet = meters * CV.METER_TO_FOOT
+    return f"{round(feet):.0f} ft" if feet < 5280.0 else f"{feet / 5280.0:.2f} mi"
 
   def _draw_status(self, rect):
     """What the map is waiting on, in place of the map."""
@@ -110,6 +147,25 @@ class NavigationPanel(Widget):
       rl.draw_texture_pro(self._texture, source, target, rl.Vector2(0, 0), 0, rl.WHITE)
     else:
       self._draw_status(map_rect)
+
+    stop_distance = self._get_stop_line_distance()
+    if stop_distance is not None:
+      target_label = self._stop_target_label(stop_distance.get("target_kind"))
+      state = stop_distance.get("state")
+      if state == "passed":
+        distance_label = f"{target_label} PASSED"
+      else:
+        distance_label = (
+          f"{target_label} {self._format_stop_distance(stop_distance.get('distance_m', 0.0))}"
+        )
+      strip = rl.Rectangle(map_rect.x, map_rect.y, map_rect.width, 29)
+      rl.draw_rectangle_rec(strip, rl.Color(7, 13, 18, 230))
+      gui_label(
+        rl.Rectangle(strip.x + 9, strip.y + 4, strip.width - 18, 22),
+        distance_label, 18, self._accent, FontWeight.BOLD,
+        alignment_vertical=TextAlignmentVertical.TOP,
+      )
+
     if self.routing:
       seconds = max(0, instruction.timeRemaining)
       remaining = max(0, instruction.distanceRemaining)
