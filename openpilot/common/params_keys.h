@@ -193,6 +193,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LastGPSPositionFused", {PERSISTENT, STRING}},
     {"LeadDepartAlert", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RedLightAssist", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"RedLightAssistMode", {PERSISTENT | BACKUP, INT, "0"}},  // 0 Off, 1 Model Stop, 2 Map Stop, 3 Model + Map Stop
+    {"RedLightAssistMinDecel", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // minimum model-predicted slowdown for Map Stop, m/s^2
+    {"RedLightAssistModeMigrated", {PERSISTENT | BACKUP, BOOL}},
     {"MapboxToken", {PERSISTENT | DONT_LOG, STRING}},
     {"MaxTimeOffroad", {PERSISTENT | BACKUP, INT, "1800"}},
     {"ModelRunnerTypeCache", {CLEAR_ON_ONROAD_TRANSITION, INT}},

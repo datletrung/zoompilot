@@ -62,7 +62,22 @@ def _fold_speed_limit_sources(params: Params) -> None:
     cloudlog.exception("params_migration_zp: SpeedLimitPolicy fold failed, retrying next boot")
 
 
+def _migrate_red_light_assist_mode(params: Params) -> None:
+  # Preserve an existing enabled RedLightAssist as Model Stop. The legacy boolean is no
+  # longer read after this one-time migration; the four-mode selector owns the feature.
+  marker = "RedLightAssistModeMigrated"
+  if params.get_bool(marker):
+    return
+  try:
+    if params.get_bool("RedLightAssist"):
+      params.put("RedLightAssistMode", 1, block=True)
+    params.put_bool(marker, True, block=True)
+  except Exception:
+    cloudlog.exception("params_migration_zp: red-light-assist mode migration failed, retrying next boot")
+
+
 def run_migration_zp(params: Params) -> None:
+  _migrate_red_light_assist_mode(params)
   _migrate_e2e_assists_on(params)
   _migrate_lane_center_ui(params)
   _fold_speed_limit_sources(params)

@@ -1,34 +1,49 @@
 """
-Red light assist: calculates a smooth deceleration request for a model-predicted stop or
-for a mapped signal the model is already slowing toward.
+Red light assist: combines a model-predicted stop with an optional map-assisted stop trigger.
 
-A mapped target never triggers braking by itself. It can trigger when the model predicts a
-sustained speed reduction, before the model has committed to a complete stop. Existing
-model-predicted stops remain supported, and a mapped target can only move their stopping
-reference closer, never farther away.
+Map data never triggers braking on its own. Map modes require the model to predict sustained
+deceleration toward a mapped traffic signal or stop line. The deceleration threshold is
+configurable so it can be tuned from driving observations.
 """
+from enum import IntEnum
+
 import numpy as np
 
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
-RED_LIGHT_BUFFER = 15.0      # m, aim this far short of the model's predicted stop (model bias seen: 10-25 m)
-RED_LIGHT_A_MAX = 2.5        # m/s^2, assist never asks for more than this
-RED_LIGHT_A_MIN = 0.3        # m/s^2, ignore tiny requests
-V_MIN = 6.0                 # m/s, below this the model / stop logic owns the final approach
-V_END_FRAC = 0.3            # model must plan to shed >=70% of speed inside its horizon to count as "stopping"
-RESIDUAL_DECEL = 2.0        # m/s^2, used to extend the model's stop point when it still has speed at 10 s
-J_IN = 1.5                  # m/s^3, max rate the assist ramps brake in
-J_OUT = 1.5                 # m/s^3, max rate it fades out
-ON_FRAMES = 4               # model frames (20 Hz) the stop condition must hold before engaging
-OFF_FRAMES = 10             # frames it must be gone before releasing
+RED_LIGHT_BUFFER = 15.0
+RED_LIGHT_A_MAX = 2.5
+RED_LIGHT_A_MIN = 0.3
+V_MIN = 6.0
+V_END_FRAC = 0.3
+RESIDUAL_DECEL = 2.0
+J_IN = 1.5
+J_OUT = 1.5
+ON_FRAMES = 4
+OFF_FRAMES = 10
 MAP_STOP_LATERAL_TOLERANCE = 12.0
 MAP_STOP_MAX_DISTANCE = 250.0
 MODEL_SLOWING_EARLY_WINDOW = 0.5
 MODEL_SLOWING_LATE_WINDOW_START = 2.0
 MODEL_SLOWING_LOOKAHEAD = 3.0
-MODEL_SLOWING_MIN_SPEED_DROP = 1.0  # m/s across the model's first 2-3 s
-MAP_STOP_LINE_BUFFER = 2.0  # m, margin before an intersected OSM stop-line geometry
-MAP_TRAFFIC_SIGNAL_BUFFER = 5.0  # m, signal node may not be exactly at the stop line
+MODEL_SLOWING_MIN_DECEL = 1.0  # m/s^2; persisted as RedLightAssistMinDecel
+MODEL_SLOWING_MIN_DECEL_MIN = 0.2
+MODEL_SLOWING_MIN_DECEL_MAX = 2.5
+MAP_STOP_LINE_BUFFER = 2.0
+MAP_TRAFFIC_SIGNAL_BUFFER = 5.0
+MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN = 30.0
+
+
+class RedLightAssistMode(IntEnum):
+  off = 0
+  model_stop = 1
+  map_stop = 2
+  model_and_map_stop = 3
+
+
+MAP_MODES = (RedLightAssistMode.map_stop, RedLightAssistMode.model_and_map_stop)
+MODEL_MODES = (RedLightAssistMode.model_stop, RedLightAssistMode.model_and_map_stop)
+
 
 class RedLightAssist:
   def __init__(self, dt=0.05):
@@ -49,7 +64,8 @@ class RedLightAssist:
   def model_stop_point(pos, vel, v_ego):
     """Distance (m) at which the model expects to be stopped, or None if it isn't planning a stop."""
     pos, vel = np.asarray(pos, dtype=float), np.asarray(vel, dtype=float)
-    if len(pos) < 2 or len(pos) != len(vel) or not np.all(np.isfinite(pos)) or not np.all(np.isfinite(vel)):
+    if (len(pos) < 2 or len(pos) != len(vel)
+        or not np.all(np.isfinite(pos)) or not np.all(np.isfinite(vel))):
       return None
     slow = np.nonzero(vel < 0.5)[0]
     if len(slow):
@@ -59,38 +75,35 @@ class RedLightAssist:
     return None
 
   @staticmethod
-  def model_is_slowing(vel, v_ego):
-    """Return true for a sustained, meaningful speed reduction in the near model horizon."""
+  def model_predicted_deceleration(vel, v_ego):
+    """Average predicted deceleration (m/s^2) across the near model horizon."""
     vel = np.asarray(vel, dtype=float)
     times = np.asarray(ModelConstants.T_IDXS, dtype=float)
     n = min(len(vel), len(times))
     if n < 4 or not np.isfinite(v_ego) or v_ego < V_MIN:
-      return False
+      return 0.0
 
     vel, times = vel[:n], times[:n]
     if not np.all(np.isfinite(vel)) or np.any(vel < 0.0):
-      return False
+      return 0.0
 
     early = times <= MODEL_SLOWING_EARLY_WINDOW
     late = (times >= MODEL_SLOWING_LATE_WINDOW_START) & (times <= MODEL_SLOWING_LOOKAHEAD)
     if not np.any(early) or not np.any(late):
-      return False
+      return 0.0
 
-    # Use medians over windows rather than individual samples so a single noisy model point
-    # cannot activate braking. Requiring the lower of model-start and ego speed to drop makes
-    # a static model/ego speed offset insufficient evidence of deceleration.
     initial_speed = min(float(v_ego), float(np.median(vel[early])))
     future_speed = float(np.median(vel[late]))
-    return initial_speed - future_speed >= MODEL_SLOWING_MIN_SPEED_DROP
+    initial_time = float(np.median(times[early]))
+    future_time = float(np.median(times[late]))
+    elapsed = future_time - initial_time
+    if elapsed <= 0.0:
+      return 0.0
+    return max(0.0, (initial_speed - future_speed) / elapsed)
 
   @staticmethod
   def _map_stop_distance(map_features, map_stop_target=None):
-    """Return the nearest valid mapped stop line/signal within 250 m and its buffer.
-
-    The mapped target is deliberately independent of the model's stop-point prediction: it
-    must be available before the model predicts a complete stop. Map geometry alone is not
-    sufficient to activate RLA; update() also requires model-predicted slowing.
-    """
+    """Return the nearest valid mapped stop line/signal within 250 m and its buffer."""
     if isinstance(map_stop_target, dict):
       try:
         distance = float(map_stop_target.get("distance_m"))
@@ -104,17 +117,31 @@ class RedLightAssist:
           and np.isfinite(distance) and np.isfinite(lateral)
           and 0.0 < distance <= MAP_STOP_MAX_DISTANCE
           and lateral <= MAP_STOP_LATERAL_TOLERANCE):
+        if kind == "traffic_signals":
+          # The renderer normally upgrades a sticky signal node to the stop-line way. Keep
+          # this defensive check too: prefer a nearer line for this same intersection if it
+          # becomes available one frame after the selected node.
+          stop_lines = []
+          for feature in map_features or []:
+            try:
+              line_distance = float(feature.get("distance_m"))
+              line_lateral = abs(float(feature.get("lateral_m", 0.0)))
+            except (TypeError, ValueError, AttributeError):
+              continue
+            if (feature.get("kind") == "stop_line"
+                and np.isfinite(line_distance) and np.isfinite(line_lateral)
+                and 0.0 < line_distance < distance
+                and distance - line_distance <= MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN
+                and line_lateral <= MAP_STOP_LATERAL_TOLERANCE):
+              stop_lines.append(line_distance)
+          if stop_lines:
+            return min(stop_lines), True, MAP_STOP_LINE_BUFFER
         map_buffer = MAP_STOP_LINE_BUFFER if kind == "stop_line" else MAP_TRAFFIC_SIGNAL_BUFFER
         return distance, True, map_buffer
 
-    # Compatibility/fallback path for feature payloads when mapsd's selected target is absent
-    # or invalid. Keep the nearest stop line/signal on the vehicle's path.
-    if not map_features:
-      return None, False, RED_LIGHT_BUFFER
-
     candidates = []
     confirmed = False
-    for feature in map_features:
+    for feature in map_features or []:
       try:
         distance = float(feature.get("distance_m"))
         lateral = abs(float(feature.get("lateral_m", 0.0)))
@@ -128,46 +155,71 @@ class RedLightAssist:
         continue
 
       if kind in ("stop_line", "traffic_signals"):
-        map_buffer = MAP_STOP_LINE_BUFFER if kind == "stop_line" else MAP_TRAFFIC_SIGNAL_BUFFER
-        candidates.append((distance, map_buffer))
+        buffer = MAP_STOP_LINE_BUFFER if kind == "stop_line" else MAP_TRAFFIC_SIGNAL_BUFFER
+        candidates.append((distance, buffer))
         confirmed = True
       elif kind in ("stop", "give_way", "crossing", "level_crossing"):
-        # Retain the diagnostic confirmation for other mapped stop-control features, but do
-        # not treat them as a red-light stopping target.
         confirmed = True
 
     if candidates:
-      nearest = min(candidates, key=lambda candidate: candidate[0])
-      return nearest[0], confirmed, nearest[1]
+      distance, buffer = min(candidates, key=lambda item: item[0])
+      return distance, confirmed, buffer
     return None, confirmed, RED_LIGHT_BUFFER
 
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
-             map_stop_target=None):
-    """a_model: the e2e accel candidate. Returns the (possibly more negative) candidate."""
-    if reset_state:                       # driver override / not engaged: nothing to fade
+             map_stop_target=None, mode=RedLightAssistMode.model_stop,
+             min_model_decel=MODEL_SLOWING_MIN_DECEL):
+    """Floor the e2e acceleration candidate when the selected stop mode is active."""
+    if reset_state:
       self.reset()
       return a_model
 
-    # A lead or the existing low-speed handoff keeps RLA from owning the brake.
-    allowed = (not lead_present) and v_ego >= V_MIN
-    model_stop = self.model_stop_point(model.position.x, model.velocity.x, v_ego) if allowed else None
-    mapped_stop, self.last_map_confirmed, mapped_buffer = (
-      self._map_stop_distance(map_features, map_stop_target) if allowed else (None, False, RED_LIGHT_BUFFER)
-    )
-    model_slowing = mapped_stop is not None and self.model_is_slowing(model.velocity.x, v_ego)
+    try:
+      mode = RedLightAssistMode(int(mode))
+    except (TypeError, ValueError):
+      self.reset()
+      return a_model
 
-    # The model's full-stop prediction remains a valid trigger. Earlier in the approach, a
-    # mapped signal plus sustained model slowdown is enough; do not wait for model_stop_point().
-    map_stop_requested = mapped_stop is not None and model_slowing
+    if mode == RedLightAssistMode.off:
+      self.reset()
+      return a_model
+
+    try:
+      min_model_decel = float(min_model_decel)
+    except (TypeError, ValueError):
+      min_model_decel = MODEL_SLOWING_MIN_DECEL
+    if not np.isfinite(min_model_decel):
+      min_model_decel = MODEL_SLOWING_MIN_DECEL
+    min_model_decel = float(np.clip(
+      min_model_decel, MODEL_SLOWING_MIN_DECEL_MIN, MODEL_SLOWING_MIN_DECEL_MAX,
+    ))
+
+    allowed = (not lead_present) and v_ego >= V_MIN
+    model_stop = (
+      self.model_stop_point(model.position.x, model.velocity.x, v_ego)
+      if allowed and mode in MODEL_MODES else None
+    )
+
+    mapped_stop = None
+    mapped_buffer = RED_LIGHT_BUFFER
+    if allowed and mode in MAP_MODES:
+      mapped_stop, self.last_map_confirmed, mapped_buffer = self._map_stop_distance(
+        map_features, map_stop_target,
+      )
+    else:
+      self.last_map_confirmed = False
+
+    model_decel = self.model_predicted_deceleration(model.velocity.x, v_ego) if allowed else 0.0
+    map_stop_requested = (
+      mapped_stop is not None
+      and model_decel >= min_model_decel
+    )
     stopping = model_stop is not None or map_stop_requested
+
     x_stop = model_stop
     stop_buffer = RED_LIGHT_BUFFER
-
-    if model_stop is not None and mapped_stop is not None and mapped_stop <= model_stop:
-      # A mapped checkline may pull a late model stop closer, never move an earlier stop away.
-      x_stop = mapped_stop
-      stop_buffer = mapped_buffer
-    elif model_stop is None and map_stop_requested:
+    if map_stop_requested and (model_stop is None or mapped_stop <= model_stop):
+      # Map data may pull a later model stop closer, never move an earlier stop farther away.
       x_stop = mapped_stop
       stop_buffer = mapped_buffer
 
@@ -178,21 +230,27 @@ class RedLightAssist:
 
     if not self.active and self.on_cnt >= ON_FRAMES:
       self.active = True
-      self.a_out = min(a_model, 0.0)      # seed from what the model asks now, ramp from there
+      self.a_out = min(a_model, 0.0)
     if not self.active:
       return a_model
 
-    target = 0.0                          # default: fade out
+    target = 0.0
     if stopping and x_stop is not None:
-      s = max(x_stop - stop_buffer, 0.5 * x_stop)
-      a_req = float(np.clip(v_ego ** 2 / (2.0 * max(s, 1.0)), 0.0, RED_LIGHT_A_MAX))
-      if a_req >= RED_LIGHT_A_MIN:
-        target = -a_req
+      distance_to_target = max(x_stop - stop_buffer, 0.5 * x_stop)
+      required_decel = float(np.clip(
+        v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)),
+        0.0, RED_LIGHT_A_MAX,
+      ))
+      if required_decel >= RED_LIGHT_A_MIN:
+        target = -required_decel
 
-    # Rate-limited both ways: brake builds at J_IN, fades at J_OUT.
-    self.a_out = float(np.clip(target, self.a_out - J_IN * self.dt, self.a_out + J_OUT * self.dt))
+    self.a_out = float(np.clip(
+      target,
+      self.a_out - J_IN * self.dt,
+      self.a_out + J_OUT * self.dt,
+    ))
 
     if not stopping and self.off_cnt >= OFF_FRAMES and self.a_out > -0.01:
-      self.reset()                        # fully faded, safe to drop state
+      self.reset()
       return a_model
     return min(a_model, self.a_out)

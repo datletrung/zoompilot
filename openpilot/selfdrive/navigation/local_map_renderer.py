@@ -14,6 +14,7 @@ import numpy as np
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.navigation.renderer import SIZE
+from openpilot.selfdrive.navigation.stop_path import project_stop_features_on_roads, select_stop_target
 
 EARTH_CIRCUMFERENCE = 40075016.68557849
 
@@ -94,6 +95,7 @@ MAX_ROAD_DISTANCE = 100.0
 
 TILE_CACHE_SIZE = 16
 STOP_FEATURE_CACHE_SIZE = 128
+ROAD_FEATURE_CACHE_SIZE = 8  # only the current area is needed; road ways are much larger than stop features
 
 BACKGROUND = 14
 CASING_COLOR = 255
@@ -649,6 +651,7 @@ class LocalMapRenderer:
     # builds. Keep their cache independent so background LOD rebuilds cannot
     # evict nearby signals/stop lines every time they load a wider tile window.
     self._stop_feature_cache = OrderedDict()
+    self._road_feature_cache = OrderedDict()
     self._stop_target_key = None
     self._tile_lock = threading.Lock()
 
@@ -745,9 +748,10 @@ class LocalMapRenderer:
     key = (south, west)
 
     with self._tile_lock:
-      if key in self.cache and key in self._stop_feature_cache:
+      if key in self.cache and key in self._stop_feature_cache and key in self._road_feature_cache:
         self.cache.move_to_end(key)
         self._stop_feature_cache.move_to_end(key)
+        self._road_feature_cache.move_to_end(key)
         return self.cache[key]
 
       # The road-tile LRU and stop-feature LRU are intentionally independent.
@@ -763,6 +767,7 @@ class LocalMapRenderer:
         offline = self.schema.Offline.from_bytes_packed(data)
         records = []
         stop_features = []
+        road_features = []
 
         for way in offline.ways:
           if len(way.nodes) < 2:
@@ -799,6 +804,18 @@ class LocalMapRenderer:
               "longitude": float(np.mean(coordinates[:, 0])),
               "latitude": float(np.mean(coordinates[:, 1])),
               "coordinates": line_coordinates,
+            })
+
+          highway = tags.get("highway")
+          if highway and highway not in {
+            "footway", "path", "cycleway", "steps", "pedestrian", "bridleway",
+            "construction", "proposed", "platform",
+          }:
+            road_features.append({
+              "id": int(way.id),
+              "highway": highway,
+              "node_ids": [int(node.id) for node in way.nodes],
+              "coordinates": coordinates.tolist(),
             })
 
           mercator_points = _mercator(coordinates)
@@ -844,6 +861,10 @@ class LocalMapRenderer:
         self._stop_feature_cache.move_to_end(key)
         while len(self._stop_feature_cache) > STOP_FEATURE_CACHE_SIZE:
           self._stop_feature_cache.popitem(last=False)
+        self._road_feature_cache[key] = road_features
+        self._road_feature_cache.move_to_end(key)
+        while len(self._road_feature_cache) > ROAD_FEATURE_CACHE_SIZE:
+          self._road_feature_cache.popitem(last=False)
 
       except Exception as exc:
         raise RuntimeError(f"Failed to decode map tile {path}: {exc}") from exc
@@ -855,37 +876,51 @@ class LocalMapRenderer:
       return tile
 
   def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0):
-    """Return nearby OSM stop lines and traffic-control nodes in the vehicle frame.
+    """Return stop controls projected along the best-matching local OSM road way.
 
-    This is a data-only query; it does not create a stop request. Longitudinal
-    control still requires the model to predict a stop before OSM can corroborate it.
+    When no direction-consistent road geometry is available, fall back to the measured
+    vehicle heading. The fallback is intentionally secondary because it cannot follow bends.
     """
     longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
     max_distance_m = max(0.0, float(max_distance_m))
-    angle = math.radians(bearing)
-    sin_bearing, cos_bearing = math.sin(angle), math.cos(angle)
-    found = {}
+    stop_features = []
+    road_features = []
 
     for south, west in self._window_tile_indices(longitude, latitude, max_distance_m):
       self._load_tile(south, west)
       key = (round(south, 6), round(west, 6))
-      # Snapshot under the same lock used by tile loaders. Background layer
-      # workers may populate/evict feature-cache entries concurrently.
       with self._tile_lock:
         features = tuple(self._stop_feature_cache.get(key, ()))
+        roads = tuple(self._road_feature_cache.get(key, ()))
         if key in self._stop_feature_cache:
           self._stop_feature_cache.move_to_end(key)
-      for feature in features:
-        en = _geo_to_local(feature["longitude"], feature["latitude"], longitude, latitude)
-        forward = float(en[0] * sin_bearing + en[1] * cos_bearing)
-        lateral = float(en[0] * cos_bearing - en[1] * sin_bearing)
-        if not (-5.0 <= forward <= max_distance_m and abs(lateral) <= 20.0):
-          continue
-        item = dict(feature)
-        item.pop("coordinates", None)
-        item["distance_m"] = forward
-        item["lateral_m"] = lateral
-        found[(item["kind"], item["id"])] = item
+        if key in self._road_feature_cache:
+          self._road_feature_cache.move_to_end(key)
+      stop_features.extend(features)
+      road_features.extend(roads)
+
+    road_matches = project_stop_features_on_roads(
+      road_features, stop_features, longitude, latitude, bearing, max_distance_m,
+    )
+    if road_matches is not None:
+      return road_matches
+
+    # No trustworthy road way around the current pose. Retain the legacy heading projection
+    # as a conservative fallback rather than suppressing all mapped controls.
+    angle = math.radians(bearing)
+    sin_bearing, cos_bearing = math.sin(angle), math.cos(angle)
+    found = {}
+    for feature in stop_features:
+      en = _geo_to_local(feature["longitude"], feature["latitude"], longitude, latitude)
+      forward = float(en[0] * sin_bearing + en[1] * cos_bearing)
+      lateral = float(en[0] * cos_bearing - en[1] * sin_bearing)
+      if not (-5.0 <= forward <= max_distance_m and abs(lateral) <= 20.0):
+        continue
+      item = dict(feature)
+      item.pop("coordinates", None)
+      item["distance_m"] = forward
+      item["lateral_m"] = lateral
+      found[(item["kind"], item["id"])] = item
 
     return sorted(found.values(), key=lambda item: item["distance_m"])[:32]
 
@@ -927,122 +962,32 @@ class LocalMapRenderer:
     }
 
   def get_stop_line_distance(self, longitude, latitude, bearing,
-                             max_distance_m=250.0):
-    """Measure signed along-heading distance to the next mapped stop line.
+                             max_distance_m=250.0, stop_features=None):
+    """Select the next road-relative stop line, falling back to a signal node.
 
-    Real road_marking=stop_line ways are intersected as geometry. Traffic
-    signals and stop/give-way signs are fallback targets only, and retain
-    their own kind so the UI does not label their position as a stop line.
+    If a signal node was selected first, a newly visible stop-line way can replace it when
+    both point to the same intersection. Once a stop line is selected it remains stable
+    through GPS jitter until it is passed.
     """
-    longitude = float(longitude)
-    latitude = float(latitude)
-    bearing = float(bearing)
-    max_distance_m = max(0.0, float(max_distance_m))
+    if stop_features is None:
+      stop_features = self.get_upcoming_stop_features(
+        longitude, latitude, bearing, max_distance_m=max_distance_m,
+      )
 
-    angle = math.radians(bearing)
-    direction = np.asarray((math.sin(angle), math.cos(angle)), dtype=np.float64)
-    candidates = {}
-
-    for south, west in self._window_tile_indices(longitude, latitude, max_distance_m):
-      self._load_tile(south, west)
-      tile_key = (round(south, 6), round(west, 6))
-      with self._tile_lock:
-        features = tuple(self._stop_feature_cache.get(tile_key, ()))
-        if tile_key in self._stop_feature_cache:
-          self._stop_feature_cache.move_to_end(tile_key)
-      for feature in features:
-        kind = feature.get("kind")
-        feature_id = int(feature.get("id", 0))
-        key = (kind, feature_id)
-
-        if kind == "stop_line":
-          coordinates = feature.get("coordinates", ())
-          if len(coordinates) < 2:
-            continue
-          points = [
-            _geo_to_local(point[0], point[1], longitude, latitude)
-            for point in coordinates
-          ]
-          for start, end in zip(points, points[1:]):
-            segment = end - start
-            segment_length = float(np.linalg.norm(segment))
-            if segment_length < 1.0:
-              continue
-
-            # A stop line should cross the vehicle's direction of travel,
-            # not run parallel to it along the road.
-            alignment = abs(float(np.dot(segment / segment_length, direction)))
-            if alignment > 0.75:
-              continue
-
-            denominator = (
-              direction[0] * segment[1] - direction[1] * segment[0]
-            )
-            if abs(denominator) < 1e-6:
-              continue
-
-            distance = (
-              start[0] * segment[1] - start[1] * segment[0]
-            ) / denominator
-            fraction = (
-              start[0] * direction[1] - start[1] * direction[0]
-            ) / denominator
-            if not (-25.0 <= distance <= max_distance_m and 0.0 <= fraction <= 1.0):
-              continue
-
-            candidate = {
-              "kind": kind,
-              "id": feature_id,
-              "distance_m": float(distance),
-              "lateral_m": 0.0,
-            }
-            previous = candidates.get(key)
-            if previous is None or abs(distance) < abs(previous["distance_m"]):
-              candidates[key] = candidate
-
-        elif kind in ("traffic_signals", "stop", "give_way"):
-          east_north = _geo_to_local(
-            feature["longitude"], feature["latitude"], longitude, latitude,
-          )
-          distance = float(np.dot(east_north, direction))
-          lateral = float(
-            east_north[0] * direction[1] - east_north[1] * direction[0]
-          )
-          if -25.0 <= distance <= max_distance_m and abs(lateral) <= 12.0:
-            candidates[key] = {
-              "kind": kind,
-              "id": feature_id,
-              "distance_m": distance,
-              "lateral_m": lateral,
-            }
-
-    selected = candidates.get(self._stop_target_key)
-    if selected is not None and selected["distance_m"] >= -20.0:
-      # Keep the same physical target through GPS jitter and until it is
-      # clearly behind the vehicle. Do not jump to another nearby node.
-      pass
-    else:
-      self._stop_target_key = None
-      line_candidates = [
-        item for item in candidates.values()
-        if item["kind"] == "stop_line" and item["distance_m"] >= 0.0
-      ]
-      fallback_candidates = [
-        item for item in candidates.values()
-        if item["kind"] != "stop_line" and item["distance_m"] >= 0.0
-      ]
-      pool = line_candidates if line_candidates else fallback_candidates
-      selected = min(pool, key=lambda item: item["distance_m"]) if pool else None
-      if selected is not None:
-        self._stop_target_key = (selected["kind"], selected["id"])
-
+    candidates = [
+      item for item in stop_features
+      if item.get("kind") in ("stop_line", "traffic_signals", "stop", "give_way")
+    ]
+    selected = select_stop_target(candidates, self._stop_target_key)
     if selected is None:
+      self._stop_target_key = None
       return {
         "valid": False,
         "state": "unavailable",
         "timestamp": time.monotonic(),
       }
 
+    self._stop_target_key = (selected["kind"], selected["id"])
     distance = float(selected["distance_m"])
     state = "passed" if distance < -2.0 else ("at_line" if distance <= 1.0 else "approaching")
     return {
@@ -1054,6 +999,7 @@ class LocalMapRenderer:
       "lateral_m": float(selected["lateral_m"]),
       "timestamp": time.monotonic(),
     }
+
 
   @staticmethod
   def _window_tile_indices(longitude, latitude, half_m):

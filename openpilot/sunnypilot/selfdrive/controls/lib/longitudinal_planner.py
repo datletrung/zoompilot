@@ -37,7 +37,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.radar_stop import RadarStopBonu
 from openpilot.sunnypilot.selfdrive.controls.lib.roll_in import RollIn
 from openpilot.sunnypilot.selfdrive.controls.lib.stock_gap import StockGap
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
-from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import RedLightAssist
+from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
+  MODEL_SLOWING_MIN_DECEL, RedLightAssist, RedLightAssistMode,
+)
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
@@ -259,19 +261,39 @@ class LongitudinalPlannerSP:
 
   def apply_red_light_assist(self, sm: messaging.SubMaster, a_e2e: float, v_ego: float,
                              reset_state: bool) -> float:
-    """Floors the e2e candidate for a model-predicted stop or slowdown toward a mapped signal."""
+    """Apply the selected model-stop and/or map-stop assist mode."""
     if not self.openpilot_longitudinal:
       self.red_light_assist.reset()
       return a_e2e
-    if not self.params.get_bool("RedLightAssist"):
+
+    try:
+      mode = RedLightAssistMode(int(self.params.get("RedLightAssistMode", return_default=True) or 0))
+    except (TypeError, ValueError):
+      mode = RedLightAssistMode.off
+
+    if mode == RedLightAssistMode.off:
       self.red_light_assist.reset()
       return a_e2e
+
+    if mode in (RedLightAssistMode.map_stop, RedLightAssistMode.model_and_map_stop):
+      map_features = self._get_osm_stop_features()
+      map_stop_target = self._get_osm_stop_target()
+    else:
+      map_features = None
+      map_stop_target = None
+
+    try:
+      min_model_decel = float(self.params.get("RedLightAssistMinDecel", return_default=True) or MODEL_SLOWING_MIN_DECEL)
+    except (TypeError, ValueError):
+      min_model_decel = MODEL_SLOWING_MIN_DECEL
+
     lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
-    map_features = self._get_osm_stop_features()
-    map_stop_target = self._get_osm_stop_target()
     return self.red_light_assist.update(
       sm['modelV2'], v_ego, a_e2e, lead, reset_state,
-      map_features=map_features, map_stop_target=map_stop_target,
+      map_features=map_features,
+      map_stop_target=map_stop_target,
+      mode=mode,
+      min_model_decel=min_model_decel,
     )
 
   def _update_curve_speed(self) -> None:
