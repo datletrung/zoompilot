@@ -21,8 +21,8 @@ from openpilot.common.spinner import Spinner
 from openpilot.common.version import is_prebuilt
 from openpilot.sunnypilot.mapd import MAPD_PATH, MAPD_BIN_DIR
 
-VERSION = "v1.12.0"
-URL = f"https://github.com/pfeiferj/openpilot-mapd/releases/download/{VERSION}/mapd"
+VERSION = "v1.13.1"
+URL = f"https://github.com/datletrung/mapd/releases/download/{VERSION}/mapd"
 
 
 def update_installed_version(version: str, params: Params | None = None) -> None:
@@ -37,14 +37,19 @@ class MapdInstallManager:
     self._spinner = spinner_ref
     self._params = Params()
 
-  def download(self) -> None:
+  def download(self) -> bool:
     self.ensure_directories_exist()
-    self._download_file()
-    update_installed_version(VERSION, self._params)
+    if not self._download_file():
+      logging.getLogger("mapd").error("mapd download failed; installed version was not changed")
+      return False
 
-  def check_and_download(self) -> None:
-    if self.download_needed():
-      self.download()
+    update_installed_version(VERSION, self._params)
+    return True
+
+  def check_and_download(self) -> bool:
+    if not self.download_needed():
+      return True
+    return self.download()
 
   def download_needed(self) -> bool:
     return not os.path.exists(MAPD_PATH) or self.get_installed_version() != VERSION
@@ -58,35 +63,41 @@ class MapdInstallManager:
 
   @staticmethod
   def _safe_write_and_set_executable(file_path: Path, content: bytes) -> None:
+    if not content:
+      raise ValueError("Downloaded mapd binary is empty")
+
     with open(file_path, 'wb') as output:
       output.write(content)
       output.flush()
       os.fsync(output.fileno())
+
     current_permissions = stat.S_IMODE(os.lstat(file_path).st_mode)
     os.chmod(file_path, current_permissions | stat.S_IEXEC)
 
-  def _download_file(self, num_retries=5) -> None:
+  def _download_file(self, num_retries: int = 5) -> bool:
     temp_file = Path(MAPD_PATH + ".tmp")
     download_timeout = 60
+    logger = logging.getLogger("mapd")
+
     for cnt in range(num_retries):
       try:
         response = requests.get(URL, stream=True, timeout=download_timeout)
         response.raise_for_status()
         self._safe_write_and_set_executable(temp_file, response.content)
-        # No exceptions encountered. Safe to replace original file.
+        # Replace the existing binary only after the new download is fully written.
         temp_file.replace(MAPD_PATH)
-        return
-      except requests.exceptions.ReadTimeout:
-        self._spinner.update(f"ReadTimeout caught. Timeout is [{download_timeout}]. Retrying download... [{cnt}]")
-        time.sleep(0.5)
-      except requests.exceptions.RequestException as e:
-        self._spinner.update(f"RequestException caught: {e}. Retrying download... [{cnt}]")
-        time.sleep(0.5)
+        return True
+      except (requests.exceptions.RequestException, OSError, ValueError) as e:
+        self._spinner.update(f"mapd download failed: {e}. Retrying... [{cnt + 1}/{num_retries}]")
+        if temp_file.exists():
+          temp_file.unlink()
+        if cnt + 1 < num_retries:
+          time.sleep(0.5)
 
-    # Delete temp file if the process was not successful.
     if temp_file.exists():
       temp_file.unlink()
-    logging.getLogger("mapd").error("Failed to download file after all retries")
+    logger.error("Failed to download mapd after %s attempts", num_retries)
+    return False
 
   def get_installed_version(self) -> str:
     return str(self._params.get("MapdVersion") or "")
@@ -123,9 +134,15 @@ class MapdInstallManager:
         return
 
       if self.wait_for_internet_connection(return_on_failure=True):
-        self._spinner.update(f"Downloading pfeiferj's mapd [{self.get_installed_version()}] => [{VERSION}].")
+        self._spinner.update(f"Downloading datletrung's mapd [{self.get_installed_version()}] => [{VERSION}].")
         time.sleep(0.1)
-        self.check_and_download()
+        if not self.check_and_download():
+          self._spinner.update("mapd download failed. The installed version was not changed; try again on the next boot.")
+          time.sleep(5)
+      else:
+        self._spinner.update("No internet connection. mapd was not updated.")
+        time.sleep(5)
+
       self._spinner.close()
 
     except Exception:
