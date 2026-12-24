@@ -259,7 +259,7 @@ class LongitudinalPlannerSP:
 
   def apply_red_light_assist(self, sm: messaging.SubMaster, a_e2e: float, v_ego: float,
                              reset_state: bool) -> float:
-    """Floors the e2e candidate with a front-loaded constant-decel stop when the model is stopping for a light."""
+    """Floors the e2e candidate for a model-predicted stop or slowdown toward a mapped signal."""
     if not self.openpilot_longitudinal:
       self.red_light_assist.reset()
       return a_e2e
