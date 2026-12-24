@@ -459,9 +459,9 @@
                     }
                   },
                   "min": 0.1,
-                  "max": 5.0,
+                  "max": 5,
                   "step": 0.1,
-                  "unit": "m/s\u00b2",
+                  "unit": "m/s²",
                   "enablement": [
                     {
                       "type": "param",
@@ -494,8 +494,8 @@
                       "false": "(Offline Only)"
                     }
                   },
-                  "min": 0.0,
-                  "max": 1.0,
+                  "min": 0,
+                  "max": 1,
                   "step": 0.01,
                   "enablement": [
                     {
@@ -822,6 +822,77 @@
                   "equals": true
                 }
               ]
+            },
+            {
+              "key": "RedLightAssistMode",
+              "widget": "multiple_button",
+              "title": "Red Light Assist",
+              "description": "Off disables it. Model Stop uses only complete model stop predictions. Map Stop uses a mapped signal or stop line plus sustained model deceleration to begin braking earlier. Model + Map Stop uses both.",
+              "options": [
+                {
+                  "value": 0,
+                  "label": "Off"
+                },
+                {
+                  "value": 1,
+                  "label": "Model Stop"
+                },
+                {
+                  "value": 2,
+                  "label": "Map Stop"
+                },
+                {
+                  "value": 3,
+                  "label": "Model + Map Stop"
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "capability",
+                  "field": "has_longitudinal_control",
+                  "equals": true
+                },
+                {
+                  "type": "not_engaged"
+                }
+              ]
+            },
+            {
+              "key": "RedLightAssistMinDecel",
+              "widget": "option",
+              "title": "Map Trigger Deceleration",
+              "description": "Minimum average model-predicted deceleration over the next 2–3 seconds before a mapped signal can trigger braking. Higher values are more selective.",
+              "min": 0.2,
+              "max": 2.5,
+              "step": 0.1,
+              "unit": "m/s²",
+              "visibility": [
+                {
+                  "type": "any",
+                  "conditions": [
+                    {
+                      "type": "param",
+                      "key": "RedLightAssistMode",
+                      "equals": 2
+                    },
+                    {
+                      "type": "param",
+                      "key": "RedLightAssistMode",
+                      "equals": 3
+                    }
+                  ]
+                }
+              ],
+              "enablement": [
+                {
+                  "type": "capability",
+                  "field": "has_longitudinal_control",
+                  "equals": true
+                },
+                {
+                  "type": "not_engaged"
+                }
+              ]
             }
           ]
         },
@@ -1128,7 +1199,7 @@
                 {
                   "key": "SpeedLimitOffsetTier1",
                   "widget": "option",
-                  "title": "Per Speed - 0\u201350 km/h (0\u201331 mph)",
+                  "title": "Per Speed - 0–50 km/h (0–31 mph)",
                   "description": "Applies when the speed limit is 0 to 50 km/h (0 to 31 mph).",
                   "min": -30,
                   "max": 30,
@@ -1149,7 +1220,7 @@
                 {
                   "key": "SpeedLimitOffsetTier2",
                   "widget": "option",
-                  "title": "Per Speed - 51\u201360 km/h (32\u201337 mph)",
+                  "title": "Per Speed - 51–60 km/h (32–37 mph)",
                   "description": "Applies when the speed limit is 51 to 60 km/h (32 to 37 mph).",
                   "min": -30,
                   "max": 30,
@@ -1170,7 +1241,7 @@
                 {
                   "key": "SpeedLimitOffsetTier3",
                   "widget": "option",
-                  "title": "Per Speed - 61\u201380 km/h (38\u201350 mph)",
+                  "title": "Per Speed - 61–80 km/h (38–50 mph)",
                   "description": "Applies when the speed limit is 61 to 80 km/h (38 to 50 mph).",
                   "min": -30,
                   "max": 30,

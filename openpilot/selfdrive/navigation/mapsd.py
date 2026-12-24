@@ -210,6 +210,7 @@ class MapsD:
       stop_line_distance = self.renderer.get_stop_line_distance(
         position_state["longitude"], position_state["latitude"],
         position_state["bearing"], max_distance_m=250.0,
+        stop_features=stop_features,
       )
       self.mem_params.put(
         "OsmStopLineDistance",

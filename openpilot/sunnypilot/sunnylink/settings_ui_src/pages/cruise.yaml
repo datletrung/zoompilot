@@ -74,6 +74,43 @@ sections:
       label: Relaxed
     enablement:
     - $ref: '#/macros/longitudinal'
+    - key: RedLightAssistMode
+      widget: multiple_button
+      title: Red Light Assist
+      description: Off disables it. Model Stop uses only complete model stop predictions. Map Stop uses a mapped signal or stop line plus sustained model deceleration to begin braking earlier. Model + Map Stop uses both.
+      options:
+      - value: 0
+        label: Off
+      - value: 1
+        label: Model Stop
+      - value: 2
+        label: Map Stop
+      - value: 3
+        label: Model + Map Stop
+      enablement:
+      - $ref: '#/macros/longitudinal'
+      - $ref: '#/macros/not_engaged'
+    - key: RedLightAssistMinDecel
+      widget: option
+      title: Map Trigger Deceleration
+      description: Minimum average model-predicted deceleration over the next 2–3 seconds before a mapped signal can trigger braking. Higher values are more selective.
+      min: 0.2
+      max: 2.5
+      step: 0.1
+      unit: m/s²
+      visibility:
+      - type: any
+        conditions:
+        - type: param
+          key: RedLightAssistMode
+          equals: 2
+        - type: param
+          key: RedLightAssistMode
+          equals: 3
+      enablement:
+      - $ref: '#/macros/longitudinal'
+      - $ref: '#/macros/not_engaged'
+
 - id: custom_acc_increments
   title: Custom ACC Speed Intervals
   description: ''
