@@ -43,6 +43,9 @@ def test_invalid_mode_falls_back_to_legacy_always_on():
 def test_missing_mode_defaults_to_legacy_always_on():
   assert read_map_slowdown_mode(FakeParams(None)) == MapSlowdownMode.always_on
 
+def test_zero_mode_is_preserved_as_off():
+  assert read_map_slowdown_mode(FakeParams("0")) == MapSlowdownMode.off
+
 
 def test_route_mode_rejects_targets_at_straight_through_intersection():
   assert not map_target_allowed(110., MapSlowdownMode.route_available_only, True,

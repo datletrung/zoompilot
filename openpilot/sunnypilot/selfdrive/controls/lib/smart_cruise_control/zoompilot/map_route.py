@@ -13,8 +13,10 @@ class MapSlowdownMode(IntEnum):
 def read_map_slowdown_mode(params) -> MapSlowdownMode:
   """Read the persisted policy; default to the legacy always-on behavior."""
   try:
-    value = int(params.get("MapSlowdownMode", return_default=True) or 0)
-    return MapSlowdownMode(value)
+    raw_value = params.get("MapSlowdownMode", return_default=True)
+    if raw_value is None or raw_value == "":
+      return MapSlowdownMode.always_on
+    return MapSlowdownMode(int(raw_value))
   except (TypeError, ValueError):
     return MapSlowdownMode.always_on
 
