@@ -34,7 +34,7 @@ MAP_SLOWDOWN_MODE_BUTTONS = [tr("Off"), tr("Always On"), tr("Route Available Onl
 MAP_SLOWDOWN_MODE_DESCRIPTIONS = [
   tr("Off: Disable map-based curve slowdown."),
   tr("Always On: Use map-based curve targets whether or not navigation is active."),
-  tr("Route Available Only: Use map targets only with an active navigation route. Targets near straight-through intersections are ignored."),
+  tr("Route Available Only: Use map targets that match the active navigation route. This avoids slowing for map targets on intersecting side roads."),
 ]
 
 

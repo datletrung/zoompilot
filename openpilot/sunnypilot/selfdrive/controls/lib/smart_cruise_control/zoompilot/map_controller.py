@@ -95,8 +95,12 @@ class SmartCruiseControlMap(MapProfile, UpstreamMap):
     self.v_target, self.target_lat, self.target_lon, self.target_distance = 0., 0., 0., 0.
 
   def update_calculations(self, sm: messaging.SubMaster) -> None:
-    nav_valid = bool(getattr(sm, "valid", {}).get("navInstruction", False))
-    if not map_slowdown_enabled(self.map_slowdown_mode, nav_valid):
+    service_valid = getattr(sm, "valid", {})
+    nav_valid = bool(service_valid.get("navInstruction", False))
+    route_message_valid = bool(service_valid.get("navRoute", False))
+    route_coordinates = sm["navRoute"].coordinates if nav_valid and route_message_valid else None
+    route_available = route_coordinates is not None and len(route_coordinates) >= 2
+    if not map_slowdown_enabled(self.map_slowdown_mode, route_available):
       self.candidate, self.candidate_age = None, 0
       self._release_target()
       return
@@ -118,7 +122,8 @@ class SmartCruiseControlMap(MapProfile, UpstreamMap):
     ahead = [
       (p, d - travelled) for p, d in zip(self.target_velocities[start:], distances[start:], strict=True)
       if d >= travelled and map_target_allowed(
-        d - travelled, self.map_slowdown_mode, nav_valid, nav_instruction, self.map_turn_slowdown)
+        d - travelled, self.map_slowdown_mode, route_available, nav_instruction, self.map_turn_slowdown,
+        p["latitude"], p["longitude"], route_coordinates)
     ]
     forward = [p for p, _ in ahead]
     forward_d = [d for _, d in ahead]

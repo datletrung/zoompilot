@@ -42,6 +42,36 @@ _TURN_TYPES = {"turn", "fork", "roundabout", "rotary"}
 _TURN_MODIFIERS = {"left", "right", "slight left", "slight right", "sharp left", "sharp right", "uturn"}
 
 
+_EARTH_RADIUS_M = 6371008.8
+_MAX_ROUTE_SNAP_DISTANCE_M = 35.0
+
+
+def distance_to_route(latitude: float, longitude: float, route_coordinates) -> float:
+  """Minimum cross-track distance from an OSM target to the active navigation polyline."""
+  if route_coordinates is None or len(route_coordinates) < 2:
+    return math.inf
+
+  lat_scale = math.cos(math.radians(latitude))
+  best = math.inf
+  try:
+    for start, end in zip(route_coordinates, route_coordinates[1:]):
+      ax = math.radians(float(start.longitude) - longitude) * _EARTH_RADIUS_M * lat_scale
+      ay = math.radians(float(start.latitude) - latitude) * _EARTH_RADIUS_M
+      bx = math.radians(float(end.longitude) - longitude) * _EARTH_RADIUS_M * lat_scale
+      by = math.radians(float(end.latitude) - latitude) * _EARTH_RADIUS_M
+      dx, dy = bx - ax, by - ay
+      length_sq = dx * dx + dy * dy
+      fraction = 0.0 if length_sq <= 1e-9 else max(0.0, min(1.0, -(ax * dx + ay * dy) / length_sq))
+      best = min(best, math.hypot(ax + fraction * dx, ay + fraction * dy))
+  except (AttributeError, TypeError, ValueError):
+    return math.inf
+  return best
+
+
+def target_on_route(latitude: float, longitude: float, route_coordinates) -> bool:
+  return distance_to_route(latitude, longitude, route_coordinates) <= _MAX_ROUTE_SNAP_DISTANCE_M
+
+
 def is_turn_maneuver(instruction) -> bool:
   if instruction is None:
     return False
@@ -51,7 +81,8 @@ def is_turn_maneuver(instruction) -> bool:
 
 
 def map_target_allowed(distance: float, mode: MapSlowdownMode | int, route_available: bool,
-                       instruction, turn_slowdown_enabled: bool) -> bool:
+                       instruction, turn_slowdown_enabled: bool, target_latitude: float | None = None,
+                       target_longitude: float | None = None, route_coordinates=None) -> bool:
   """Filter map targets at the upcoming maneuver when route intent is known.
 
   In Route Available Only mode, targets elsewhere on the route still support ordinary curve
@@ -67,7 +98,9 @@ def map_target_allowed(distance: float, mode: MapSlowdownMode | int, route_avail
     mode = MapSlowdownMode.always_on
   if mode != MapSlowdownMode.route_available_only:
     return True
-  if instruction is None:
+  if instruction is None or target_latitude is None or target_longitude is None:
+    return False
+  if not target_on_route(target_latitude, target_longitude, route_coordinates):
     return False
 
   try:
