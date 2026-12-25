@@ -20,7 +20,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_contro
   ACTIVE_STATES, ENABLED_STATES, R, TO_RADIANS, MapState, SmartCruiseControlMap as UpstreamMap, distance_to_point, velocities_from_param)
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.speed_profile import lead_distance, required_decel
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.curve_speed_profile import MapProfile
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.map_route import map_slowdown_enabled, map_target_allowed, read_map_slowdown_mode
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.map_route import (
+  map_slowdown_enabled, map_target_allowed, read_map_slowdown_mode,
+)
 
 __all__ = ['ACTIVE_STATES', 'ENABLED_STATES', 'MapState', 'R', 'SmartCruiseControlMap', 'target_binds']
 

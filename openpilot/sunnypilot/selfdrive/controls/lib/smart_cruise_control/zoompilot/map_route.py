@@ -38,12 +38,12 @@ def map_slowdown_enabled(mode: MapSlowdownMode | int, route_available: bool) -> 
 # navigation route. This window associates a target with its upcoming intersection/turn without
 # filtering ordinary curve targets elsewhere on the active route.
 _MANEUVER_MATCH_TOLERANCE = 75.0
-_TURN_TYPES = {"turn", "fork", "roundabout", "rotary"}
-_TURN_MODIFIERS = {"left", "right", "slight left", "slight right", "sharp left", "sharp right", "uturn"}
+_TURN_TYPES = {"turn", "fork", "end of road", "roundabout", "roundabout turn", "rotary", "exit roundabout", "exit rotary"}
+_TURN_MODIFIERS = {"left", "right", "slight left", "slight right", "sharp left", "sharp right", "uturn", "u-turn", "u turn"}
 
 
 _EARTH_RADIUS_M = 6371008.8
-_MAX_ROUTE_SNAP_DISTANCE_M = 35.0
+_MAX_ROUTE_SNAP_DISTANCE_M = 25.0
 
 
 def distance_to_route(latitude: float, longitude: float, route_coordinates) -> float:
@@ -54,7 +54,8 @@ def distance_to_route(latitude: float, longitude: float, route_coordinates) -> f
   lat_scale = math.cos(math.radians(latitude))
   best = math.inf
   try:
-    for start, end in zip(route_coordinates, route_coordinates[1:]):
+    for i in range(len(route_coordinates) - 1):
+      start, end = route_coordinates[i], route_coordinates[i + 1]
       ax = math.radians(float(start.longitude) - longitude) * _EARTH_RADIUS_M * lat_scale
       ay = math.radians(float(start.latitude) - latitude) * _EARTH_RADIUS_M
       bx = math.radians(float(end.longitude) - longitude) * _EARTH_RADIUS_M * lat_scale
@@ -63,7 +64,7 @@ def distance_to_route(latitude: float, longitude: float, route_coordinates) -> f
       length_sq = dx * dx + dy * dy
       fraction = 0.0 if length_sq <= 1e-9 else max(0.0, min(1.0, -(ax * dx + ay * dy) / length_sq))
       best = min(best, math.hypot(ax + fraction * dx, ay + fraction * dy))
-  except (AttributeError, TypeError, ValueError):
+  except (AttributeError, IndexError, TypeError, ValueError):
     return math.inf
   return best
 

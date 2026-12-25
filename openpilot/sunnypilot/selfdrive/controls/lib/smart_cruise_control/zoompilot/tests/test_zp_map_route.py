@@ -73,6 +73,10 @@ def test_route_mode_rejects_targets_at_straight_through_intersection():
                                 0., 0.001, coords)
 
 
+def test_end_of_road_turns_are_recognized():
+  assert is_turn_maneuver(instruction(100., "end of road", "left"))
+
+
 def test_route_mode_accepts_turn_target_only_when_enabled():
   turn = instruction(100., "turn", "right")
   coords = [
