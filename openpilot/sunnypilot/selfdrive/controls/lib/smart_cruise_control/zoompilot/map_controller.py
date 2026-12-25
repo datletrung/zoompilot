@@ -12,6 +12,7 @@ import numpy as np
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.realtime import DT_MDL
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.navd.helpers import Coordinate
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.limits import COMMIT_FRAC, PlanningLimits, get_planning_limits, \
   publish_cap_decel
@@ -19,7 +20,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_contro
   ACTIVE_STATES, ENABLED_STATES, R, TO_RADIANS, MapState, SmartCruiseControlMap as UpstreamMap, distance_to_point, velocities_from_param)
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.speed_profile import lead_distance, required_decel
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.curve_speed_profile import MapProfile
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.map_route import map_slowdown_enabled, read_map_slowdown_mode
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.map_route import map_slowdown_enabled, map_target_allowed, read_map_slowdown_mode
 
 __all__ = ['ACTIVE_STATES', 'ENABLED_STATES', 'MapState', 'R', 'SmartCruiseControlMap', 'target_binds']
 
@@ -62,10 +63,13 @@ class SmartCruiseControlMap(MapProfile, UpstreamMap):
     self._a_out = 0.
     self.fix: tuple[Coordinate, int] | None = None  # the last position with a fix, and its logMonoTime
     self.map_slowdown_mode = read_map_slowdown_mode(self.params)
+    self.map_turn_slowdown = self.params.get_bool("MapTurnSlowdown")
 
   def update_params(self) -> None:
     super().update_params()
-    self.map_slowdown_mode = read_map_slowdown_mode(self.params)
+    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+      self.map_slowdown_mode = read_map_slowdown_mode(self.params)
+      self.map_turn_slowdown = self.params.get_bool("MapTurnSlowdown")
 
   def get_a_target_from_control(self) -> float:
     # keys ICBM's overshoot gap on stock ACC; ramped since the plan aTarget seeds the MPC
@@ -110,7 +114,12 @@ class SmartCruiseControlMap(MapProfile, UpstreamMap):
     # road covered since the fix; a point that falls behind is passed
     start = int(np.argmin(distances)) if distances and min(distances) < 1000. else 0
     travelled = self.v_ego * age
-    ahead = [(p, d - travelled) for p, d in zip(self.target_velocities[start:], distances[start:], strict=True) if d >= travelled]
+    nav_instruction = sm["navInstruction"] if nav_valid else None
+    ahead = [
+      (p, d - travelled) for p, d in zip(self.target_velocities[start:], distances[start:], strict=True)
+      if d >= travelled and map_target_allowed(
+        d - travelled, self.map_slowdown_mode, nav_valid, nav_instruction, self.map_turn_slowdown)
+    ]
     forward = [p for p, _ in ahead]
     forward_d = [d for _, d in ahead]
     binds = target_binds(self.v_ego, [p["velocity"] for p in forward], forward_d, self.limits, self.is_metric)

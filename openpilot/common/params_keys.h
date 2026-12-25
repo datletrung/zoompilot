@@ -316,6 +316,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // Smart Cruise Control
     {"MapSlowdownMode", {PERSISTENT | BACKUP, INT, "1"}},  // 0 Off, 1 Always On, 2 Route Available Only
+    {"MapTurnSlowdown", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"MapTargetVelocities", {CLEAR_ON_ONROAD_TRANSITION, STRING}},
     {"SmartCruiseControlMap", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SmartCruiseControlVision", {PERSISTENT | BACKUP, BOOL, "0"}},
