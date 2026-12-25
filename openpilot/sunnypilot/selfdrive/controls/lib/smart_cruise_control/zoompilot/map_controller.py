@@ -19,6 +19,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_contro
   ACTIVE_STATES, ENABLED_STATES, R, TO_RADIANS, MapState, SmartCruiseControlMap as UpstreamMap, distance_to_point, velocities_from_param)
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.speed_profile import lead_distance, required_decel
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.curve_speed_profile import MapProfile
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot.map_route import map_slowdown_enabled, read_map_slowdown_mode
 
 __all__ = ['ACTIVE_STATES', 'ENABLED_STATES', 'MapState', 'R', 'SmartCruiseControlMap', 'target_binds']
 
@@ -60,6 +61,11 @@ class SmartCruiseControlMap(MapProfile, UpstreamMap):
     self.candidate_age = 0  # frames the same candidate has been selected
     self._a_out = 0.
     self.fix: tuple[Coordinate, int] | None = None  # the last position with a fix, and its logMonoTime
+    self.map_slowdown_mode = read_map_slowdown_mode(self.params)
+
+  def update_params(self) -> None:
+    super().update_params()
+    self.map_slowdown_mode = read_map_slowdown_mode(self.params)
 
   def get_a_target_from_control(self) -> float:
     # keys ICBM's overshoot gap on stock ACC; ramped since the plan aTarget seeds the MPC
@@ -85,6 +91,12 @@ class SmartCruiseControlMap(MapProfile, UpstreamMap):
     self.v_target, self.target_lat, self.target_lon, self.target_distance = 0., 0., 0., 0.
 
   def update_calculations(self, sm: messaging.SubMaster) -> None:
+    nav_valid = bool(getattr(sm, "valid", {}).get("navInstruction", False))
+    if not map_slowdown_enabled(self.map_slowdown_mode, nav_valid):
+      self.candidate, self.candidate_age = None, 0
+      self._release_target()
+      return
+
     age = self.fix_age(sm)
     if age is None:
       self.candidate, self.candidate_age = None, 0
