@@ -769,6 +769,13 @@ class LocalMapRenderer:
         stop_features = []
         road_features = []
 
+        # Way.nodes contains Coordinates (latitude/longitude), not MapNode
+        # objects. Recover IDs for tagged nodes from Offline.nodes by position.
+        node_ids_by_coordinate = {
+          (round(float(node.longitude), 7), round(float(node.latitude), 7)): int(node.id)
+          for node in offline.nodes
+        }
+
         for way in offline.ways:
           if len(way.nodes) < 2:
             continue
@@ -814,7 +821,13 @@ class LocalMapRenderer:
             road_features.append({
               "id": int(way.id),
               "highway": highway,
-              "node_ids": [int(node.id) for node in way.nodes],
+              "node_ids": [
+                node_ids_by_coordinate.get((
+                  round(float(node.longitude), 7),
+                  round(float(node.latitude), 7),
+                ))
+                for node in way.nodes
+              ],
               "coordinates": coordinates.tolist(),
             })
 
