@@ -104,16 +104,67 @@ class NavigationPanel(Widget):
     feet = meters * CV.METER_TO_FOOT
     return f"{round(feet):.0f} ft" if feet < 5280.0 else f"{feet / 5280.0:.2f} mi"
 
-  def _draw_status(self, rect):
-    """What the map is waiting on, in place of the map."""
-    statuses = (
-      ('GPS fix', latest_gps_source(ui_state.sm) is not None),
-      ('Route', self.routing),
-      ('Map frames', self.map_ready),
+  def _draw_loading(self, rect):
+    """Animated satellite-to-car link with compact GPS and route readiness dots."""
+    gps_ready = latest_gps_source(ui_state.sm) is not None
+    route_ready = self.routing
+
+    cx = rect.x + rect.width / 2
+    cy = rect.y + rect.height * 0.40
+
+    # Satellite at the upper-left and car at the lower-right.
+    satellite = rl.Vector2(cx - 34, cy - 13)
+    car = rl.Vector2(cx + 34, cy + 17)
+
+    panel_color = rl.Color(105, 137, 157, 255)
+    satellite_color = rl.Color(205, 220, 229, 255)
+    car_color = rl.Color(205, 220, 229, 255)
+    signal_color = rl.Color(105, 205, 226, 255)
+
+    # Solar panels and satellite body.
+    rl.draw_rectangle_rec(rl.Rectangle(satellite.x - 21, satellite.y - 5, 13, 10), panel_color)
+    rl.draw_rectangle_rec(rl.Rectangle(satellite.x + 8, satellite.y - 5, 13, 10), panel_color)
+    rl.draw_rectangle_rounded(rl.Rectangle(satellite.x - 8, satellite.y - 8, 16, 16), 0.22, 4, satellite_color)
+    rl.draw_line_ex(
+      rl.Vector2(satellite.x + 2, satellite.y - 8),
+      rl.Vector2(satellite.x + 9, satellite.y - 16), 2, satellite_color,
     )
-    for i, (name, ok) in enumerate(statuses):
-      gui_label(rl.Rectangle(rect.x + 10, rect.y + 12 + i * 28, rect.width - 20, 26), f'{name}: {"yes" if ok else "no"}', 22,
-                self._accent if ok else self._muted, FontWeight.MEDIUM, alignment_vertical=TextAlignmentVertical.TOP)
+    rl.draw_circle_v(rl.Vector2(satellite.x + 10, satellite.y - 17), 2.2, signal_color)
+
+    # Car body, cabin, windows, and wheels.
+    rl.draw_rectangle_rounded(rl.Rectangle(car.x - 20, car.y - 2, 40, 14), 0.35, 6, car_color)
+    rl.draw_rectangle_rounded(rl.Rectangle(car.x - 11, car.y - 11, 23, 12), 0.3, 5, panel_color)
+    rl.draw_rectangle_rec(rl.Rectangle(car.x - 8, car.y - 9, 7, 7), rl.Color(33, 54, 66, 255))
+    rl.draw_rectangle_rec(rl.Rectangle(car.x + 1, car.y - 9, 7, 7), rl.Color(33, 54, 66, 255))
+    wheel_color = rl.Color(28, 36, 43, 255)
+    rl.draw_circle_v(rl.Vector2(car.x - 12, car.y + 11), 3.5, wheel_color)
+    rl.draw_circle_v(rl.Vector2(car.x + 12, car.y + 11), 3.5, wheel_color)
+
+    # A faint link with moving signal packets traveling from satellite to vehicle.
+    link_start = rl.Vector2(satellite.x + 12, satellite.y + 5)
+    link_end = rl.Vector2(car.x - 17, car.y + 3)
+    rl.draw_line_ex(link_start, link_end, 1.5, rl.Color(105, 155, 174, 105))
+    elapsed = rl.get_time()
+    for i in range(3):
+      phase = (elapsed * 0.8 + i / 3) % 1.0
+      pulse = rl.Vector2(
+        link_start.x + (link_end.x - link_start.x) * phase,
+        link_start.y + (link_end.y - link_start.y) * phase,
+      )
+      rl.draw_circle_v(pulse, 2.5, signal_color)
+
+    # Three progress dots: GPS and route turn green; map readiness is represented by the map appearing.
+    dot_y = rect.y + rect.height * 0.73
+    dot_spacing = 25
+    dot_states = (gps_ready, route_ready, False)
+    for i, ready in enumerate(dot_states):
+      dot_x = cx + (i - 1) * dot_spacing
+      if ready:
+        rl.draw_circle_v(rl.Vector2(dot_x, dot_y), 9, rl.Color(53, 190, 112, 65))
+        color = rl.Color(83, 220, 139, 255)
+      else:
+        color = rl.Color(91, 108, 119, 220)
+      rl.draw_circle_v(rl.Vector2(dot_x, dot_y), 5.5, color)
 
   def _render(self, rect):
     x, y = rect.x, rect.y
@@ -146,7 +197,7 @@ class NavigationPanel(Widget):
       target = rl.Rectangle(map_rect.x + (map_rect.width - width) / 2, map_rect.y + map_rect.height - height, width, height)
       rl.draw_texture_pro(self._texture, source, target, rl.Vector2(0, 0), 0, rl.WHITE)
     else:
-      self._draw_status(map_rect)
+      self._draw_loading(map_rect)
 
     stop_distance = self._get_stop_line_distance()
     if stop_distance is not None:
