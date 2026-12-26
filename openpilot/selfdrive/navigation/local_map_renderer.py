@@ -1275,11 +1275,11 @@ class LocalMapRenderer:
       logging.exception("mapsd renderer: could not start layer %d worker", index)
 
   def _update_layers(self, longitude, latitude, origin):
-    """Build the cheap far layer first, then initialize other layers in background."""
+    """Initialize and rebuild LOD layers progressively without blocking rendering."""
 
     now = time.monotonic()
 
-    # Publish completed background builds before scheduling another one.
+    # Publish completed background builds.
     for index in range(len(LAYER_SPECS)):
       pending = self._layer_pending[index]
       if pending is not None:
@@ -1287,33 +1287,30 @@ class LocalMapRenderer:
         self._layer_pending[index] = None
         self._layer_busy[index] = False
 
-    # The far layer is inexpensive and provides an immediate rendering fallback.
-    far_index = len(LAYER_SPECS) - 1
-    if (
-      self._layers[far_index] is None
-      and not self._layer_busy[far_index]
-      and now >= self._layer_retry_time[far_index]
-    ):
-      try:
-        self._layers[far_index] = self._build_layer(
-          longitude, latitude, LAYER_SPECS[far_index]
-        )
-      except Exception:
-        self._layer_retry_time[far_index] = time.monotonic() + LAYER_RETRY_SECONDS
-        logging.exception("mapsd renderer: initial far layer build failed")
-
-    # Avoid competing large raster builds. Initialize one layer at a time,
-    # prioritizing fine, near, then mid. The far layer is only rebuilt last.
+    # Never start another build while one is already running.
     if any(self._layer_busy):
       return
 
-    for index in (0, 1, 2, far_index):
+    far_index = len(LAYER_SPECS) - 1
+
+    # The far layer is the initial fallback, so build it first.
+    # Crucially, this now happens in the background too.
+    if self._layers[far_index] is None:
+      if now >= self._layer_retry_time[far_index]:
+        self._start_layer_worker(far_index, longitude, latitude)
+      return
+
+    # Once far is available, initialize the higher-resolution layers.
+    # Keep one worker active at a time to limit CPU and memory contention.
+    for index in (0, 1, 2):
       spec = LAYER_SPECS[index]
       layer = self._layers[index]
+
       missing = layer is None
       needs_recenter = (
         layer is not None
-        and float(np.linalg.norm(self._layer_offset(layer, origin))) > spec["recenter"]
+        and float(np.linalg.norm(self._layer_offset(layer, origin)))
+        > spec["recenter"]
       )
 
       if (
@@ -1321,7 +1318,19 @@ class LocalMapRenderer:
         and now >= self._layer_retry_time[index]
       ):
         self._start_layer_worker(index, longitude, latitude)
-        break
+        return
+
+    # Rebuild far last when it needs recentering.
+    spec = LAYER_SPECS[far_index]
+    layer = self._layers[far_index]
+
+    if (
+      layer is not None
+      and float(np.linalg.norm(self._layer_offset(layer, origin)))
+      > spec["recenter"]
+      and now >= self._layer_retry_time[far_index]
+    ):
+      self._start_layer_worker(far_index, longitude, latitude)
 
   def prefetch(self, route, bearing=0.0, speed_mps=None):
     """Start progressive layer initialization without blocking navigation startup."""
