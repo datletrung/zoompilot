@@ -1256,43 +1256,84 @@ class LocalMapRenderer:
       self._layer_retry_time[index] = time.monotonic() + LAYER_RETRY_SECONDS
       self._layer_busy[index] = False
 
+  def _start_layer_worker(self, index, longitude, latitude):
+    """Start one background layer build without blocking the render thread."""
+
+    if self._layer_busy[index]:
+      return
+
+    self._layer_busy[index] = True
+    try:
+      threading.Thread(
+        target=self._layer_worker,
+        args=(index, longitude, latitude),
+        daemon=True,
+      ).start()
+    except Exception:
+      self._layer_busy[index] = False
+      self._layer_retry_time[index] = time.monotonic() + LAYER_RETRY_SECONDS
+      logging.exception("mapsd renderer: could not start layer %d worker", index)
+
   def _update_layers(self, longitude, latitude, origin):
-    """Swap finished rebuilds, build missing layers, start rebuilds when drifting."""
+    """Build the cheap far layer first, then initialize other layers in background."""
 
     now = time.monotonic()
-    for index, spec in enumerate(LAYER_SPECS):
+
+    # Publish completed background builds before scheduling another one.
+    for index in range(len(LAYER_SPECS)):
       pending = self._layer_pending[index]
       if pending is not None:
         self._layers[index] = pending
         self._layer_pending[index] = None
         self._layer_busy[index] = False
 
+    # The far layer is inexpensive and provides an immediate rendering fallback.
+    far_index = len(LAYER_SPECS) - 1
+    if (
+      self._layers[far_index] is None
+      and not self._layer_busy[far_index]
+      and now >= self._layer_retry_time[far_index]
+    ):
+      try:
+        self._layers[far_index] = self._build_layer(
+          longitude, latitude, LAYER_SPECS[far_index]
+        )
+      except Exception:
+        self._layer_retry_time[far_index] = time.monotonic() + LAYER_RETRY_SECONDS
+        logging.exception("mapsd renderer: initial far layer build failed")
+
+    # Avoid competing large raster builds. Initialize one layer at a time,
+    # prioritizing fine, near, then mid. The far layer is only rebuilt last.
+    if any(self._layer_busy):
+      return
+
+    for index in (0, 1, 2, far_index):
+      spec = LAYER_SPECS[index]
       layer = self._layers[index]
-      if layer is None:
-        # First frame (or first use): build synchronously.
-        self._layers[index] = self._build_layer(longitude, latitude, spec)
-      elif (
-        not self._layer_busy[index]
-        and now >= self._layer_retry_time[index]
+      missing = layer is None
+      needs_recenter = (
+        layer is not None
         and float(np.linalg.norm(self._layer_offset(layer, origin))) > spec["recenter"]
+      )
+
+      if (
+        (missing or needs_recenter)
+        and now >= self._layer_retry_time[index]
       ):
-        self._layer_busy[index] = True
-        threading.Thread(
-          target=self._layer_worker,
-          args=(index, longitude, latitude),
-          daemon=True,
-        ).start()
+        self._start_layer_worker(index, longitude, latitude)
+        break
 
   def prefetch(self, route, bearing=0.0, speed_mps=None):
-    """Build the LOD layers around the route origin before the first frame."""
+    """Start progressive layer initialization without blocking navigation startup."""
 
     if route is None or len(route) == 0:
       return
 
     longitude, latitude = route[0]
-    for index, spec in enumerate(LAYER_SPECS):
-      if self._layers[index] is None:
-        self._layers[index] = self._build_layer(longitude, latitude, spec)
+    origin = _mercator(
+      np.asarray([[longitude, latitude]], dtype=np.float64)
+    )[0]
+    self._update_layers(longitude, latitude, origin)
 
   def _warp_roads(self, origin, bearing, camera, zoom=1.0):
     """Fill the screen with bands, each warped from the LOD layer suited to its distance.
@@ -1304,13 +1345,30 @@ class LocalMapRenderer:
     ss = max(1, int(SUPERSAMPLE))
     out = np.full((SIZE * ss, SIZE * ss), BACKGROUND, dtype=np.uint8)
 
-    fine_layer, near_layer, mid_layer, far_layer = self._layers
+    # Use the next available coarser layer when a higher-resolution layer
+    # is still being initialized in the background.
+    def available_layer(index):
+      for fallback_index in range(index, len(self._layers)):
+        layer = self._layers[fallback_index]
+        if layer is not None:
+          return layer
+      return None
+
     if self._use_fine_layer:
       real_edges = (BAND_FORWARD_M[1], BAND_FORWARD_M[0], FINE_BAND_FORWARD_M)
-      layers = (far_layer, mid_layer, near_layer, fine_layer)
+      layers = (
+        available_layer(3),
+        available_layer(2),
+        available_layer(1),
+        available_layer(0),
+      )
     else:
       real_edges = (BAND_FORWARD_M[1], BAND_FORWARD_M[0])
-      layers = (far_layer, mid_layer, near_layer)
+      layers = (
+        available_layer(3),
+        available_layer(2),
+        available_layer(1),
+      )
 
     # Rows above y_far stay background: they would otherwise invert onto ground
     # behind the camera.
@@ -1323,7 +1381,7 @@ class LocalMapRenderer:
 
     scale = np.diag((float(ss), float(ss), 1.0))
     for layer, row_start, row_end in zip(layers, rows[:-1], rows[1:]):
-      if row_end <= row_start:
+      if layer is None or row_end <= row_start:
         continue
       matrix = _layer_matrix(
         layer, self._layer_offset(layer, origin), bearing, camera, zoom
