@@ -13,8 +13,8 @@ import raylib_nb as rl
 
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
-from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
-from openpilot.system.ui.lib.application import FontWeight, gui_app
+from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.system.ui.lib.application import FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 
@@ -145,21 +145,10 @@ class MapStopDistanceRenderer(Widget):
     text_measure = measure_text_cached(self._font_bold, distance_text, text_size)
     total_width = icon_w + gap + text_measure.x
 
-    # Use the lower-left status row where the Chestnut GPU indicator lives.
-    # On Mici, keep Map Stop immediately to its right rather than covering it.
+    # Stack Map Stop directly above the Chestnut GPU status icon.
+    # The GPU icon is 36 px tall and anchored 10 px above the bottom edge.
     x = rect.x + 14.0
-    if not gui_app.big_ui() and ui_state.chestnut_state in (
-      ChestnutState.LOADING,
-      ChestnutState.UNCOMPILED,
-      ChestnutState.FAILED,
-      ChestnutState.ACTIVE,
-    ):
-      chestnut_width = 61.0 if ui_state.chestnut_state in (
-        ChestnutState.UNCOMPILED, ChestnutState.FAILED,
-      ) else 48.0
-      x += chestnut_width + 12.0 * scale
-
-    y = rect.y + rect.height - 10.0 - icon_h
+    y = rect.y + rect.height - 10.0 - 36.0 - 8.0 * scale - icon_h
 
     # Compact traffic-light housing: black face, thin light outline, no stem.
     lamp_radius = 4.0 * scale
