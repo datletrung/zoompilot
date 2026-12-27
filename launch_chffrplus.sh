@@ -86,7 +86,7 @@ function launch {
   fi
 
   # Device-side debug logs are not used; remove leftovers from WSL diagnostics.
-  rm -f /tmp/mapsd.log /tmp/navd.log /tmp/mapd_manager.log /tmp/launch_log
+  rm -f /tmp/launch_log
 
   # start manager
   cd openpilot/system/manager
