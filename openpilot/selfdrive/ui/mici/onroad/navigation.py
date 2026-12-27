@@ -121,7 +121,13 @@ class NavigationPanel(Widget):
 
     # Subtle outer halo and globe outline.
     rl.draw_circle_v(rl.Vector2(cx, cy), radius + 8, rl.Color(40, 105, 125, 24))
-    rl.draw_circle_lines(int(cx), int(cy), radius, faint_color)
+    previous = None
+    for segment in range(65):
+      angle = segment * 2.0 * math.pi / 64
+      point = rl.Vector2(cx + radius * math.cos(angle), cy + radius * math.sin(angle))
+      if previous is not None:
+        rl.draw_line_ex(previous, point, 1.5, faint_color)
+      previous = point
 
     # Latitude rings: projected circles become progressively flatter toward the poles.
     for latitude in (-0.58, 0.0, 0.58):
