@@ -208,6 +208,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
   zoompilot @8 :LongitudinalPlanZP;
+  redLightAssistActive @9 :Bool;
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;

@@ -162,6 +162,19 @@ class TestMapStopActivation:
     assert rla.trigger_time == 0.0
 
 
+  def test_hud_assist_state_is_true_only_when_map_assist_adds_braking(self):
+    rla = RedLightAssist()
+    model = make_model(decel=1.2)
+    output = run_frames(rla, model, 50, target=signal())
+
+    assert rla.active
+    assert output < 0.0
+    assert rla.is_assisting(0.0, output)
+    assert not rla.is_assisting(output, output)
+
+    rla.reset()
+    assert not rla.is_assisting(0.0, output)
+
 class TestMapTargetValidation:
   @pytest.mark.parametrize("bad_target", [
     signal(distance=0.0),

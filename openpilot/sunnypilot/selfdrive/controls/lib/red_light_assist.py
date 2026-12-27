@@ -32,6 +32,7 @@ MODEL_SLOWING_MIN_LATCH_TIME_MIN = 0.1
 MODEL_SLOWING_MIN_LATCH_TIME_MAX = 2.0
 MODEL_ACCEL_RELEASE_MIN = 0.05  # m/s^2; a positive model action releases map braking
 MODEL_ACCEL_RELEASE_SPEED_DELTA = 0.3  # m/s over the prediction window
+ASSIST_OUTPUT_EPSILON = 0.01  # m/s^2 below the model request to count as active braking
 MAP_STOP_LINE_BUFFER = 2.0
 MAP_TRAFFIC_SIGNAL_BUFFER = 5.0
 MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN = 30.0
@@ -52,6 +53,17 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
+
+  def is_assisting(self, model_accel, output_accel):
+    """True only while Map Stop Assist actually adds braking beyond the model request."""
+    try:
+      model_accel = float(model_accel)
+      output_accel = float(output_accel)
+    except (TypeError, ValueError, OverflowError):
+      return False
+
+    return (self.active and np.isfinite(model_accel) and np.isfinite(output_accel)
+            and output_accel < model_accel - ASSIST_OUTPUT_EPSILON)
 
   @staticmethod
   def _model_speed_windows(vel, v_ego):

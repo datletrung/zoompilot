@@ -95,6 +95,7 @@ class LongitudinalPlannerSP:
     self.v_ego = 0.
     self.stop_hold = StopHold()
     self.red_light_assist = RedLightAssist(dt=DT_MDL)
+    self.red_light_assist_active = False
     self.params = Params()
     self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
 
@@ -264,6 +265,7 @@ class LongitudinalPlannerSP:
     """Apply the map-only stop assist when enabled."""
     if not self.openpilot_longitudinal or not self.params.get_bool("RedLightAssist"):
       self.red_light_assist.reset()
+      self.red_light_assist_active = False
       return a_e2e
 
     map_features = self._get_osm_stop_features()
@@ -281,13 +283,15 @@ class LongitudinalPlannerSP:
       min_latch_time = MODEL_SLOWING_MIN_LATCH_TIME
 
     lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
-    return self.red_light_assist.update(
+    assisted_accel = self.red_light_assist.update(
       sm['modelV2'], v_ego, a_e2e, lead, reset_state,
       map_features=map_features,
       map_stop_target=map_stop_target,
       min_model_decel=min_model_decel,
       min_latch_time=min_latch_time,
     )
+    self.red_light_assist_active = self.red_light_assist.is_assisting(a_e2e, assisted_accel)
+    return assisted_accel
 
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
@@ -324,6 +328,7 @@ class LongitudinalPlannerSP:
     longitudinalPlanSP.vTarget = float(self.output_v_target)
     longitudinalPlanSP.aTarget = float(self.output_a_target)
     longitudinalPlanSP.events = self.events_sp.to_msg()
+    longitudinalPlanSP.redLightAssistActive = self.red_light_assist_active
 
     # Smart Cruise Control
     smartCruiseControl = longitudinalPlanSP.smartCruiseControl
