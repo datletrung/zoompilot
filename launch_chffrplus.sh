@@ -85,8 +85,8 @@ function launch {
     agnos_init
   fi
 
-  # write tmux scrollback to a file
-  tmux capture-pane -pq -S-1000 > /tmp/launch_log
+  # Device-side debug logs are not used; remove leftovers from WSL diagnostics.
+  rm -f /tmp/mapsd.log /tmp/navd.log /tmp/mapd_manager.log /tmp/launch_log
 
   # start manager
   cd openpilot/system/manager

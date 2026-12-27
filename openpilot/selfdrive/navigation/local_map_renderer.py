@@ -14,7 +14,7 @@ import numpy as np
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.navigation.renderer import SIZE
-from openpilot.selfdrive.navigation.stop_path import project_stop_features_on_roads, select_stop_target
+from openpilot.selfdrive.navigation.stop_path import StopTargetTracker, project_stop_features_on_roads
 
 EARTH_CIRCUMFERENCE = 40075016.68557849
 
@@ -649,7 +649,7 @@ class LocalMapRenderer:
     # evict nearby signals/stop lines every time they load a wider tile window.
     self._stop_feature_cache = OrderedDict()
     self._road_feature_cache = OrderedDict()
-    self._stop_target_key = None
+    self._stop_target_tracker = StopTargetTracker()
     self._tile_lock = threading.Lock()
 
     # LOD raster layers and their background rebuild state.
@@ -987,12 +987,7 @@ class LocalMapRenderer:
 
   def get_stop_line_distance(self, longitude, latitude, bearing,
                              max_distance_m=250.0, stop_features=None):
-    """Select the next road-relative stop line, falling back to a signal node.
-
-    If a signal node was selected first, a newly visible stop-line way can replace it when
-    both point to the same intersection. Once a stop line is selected it remains stable
-    through GPS jitter until it is passed.
-    """
+    """Return the active stop target, retaining it through temporary map gaps."""
     if stop_features is None:
       stop_features = self.get_upcoming_stop_features(
         longitude, latitude, bearing, max_distance_m=max_distance_m,
@@ -1000,27 +995,26 @@ class LocalMapRenderer:
 
     candidates = [
       item for item in stop_features
-      if item.get("kind") in ("stop_line", "traffic_signals", "stop", "give_way")
+      if item.get("kind") in ("stop_line", "traffic_signals")
     ]
-    selected = select_stop_target(candidates, self._stop_target_key)
+    selected = self._stop_target_tracker.update(
+      candidates, self._filtered_speed_mps,
+    )
     if selected is None:
-      self._stop_target_key = None
       return {
         "valid": False,
-        "state": "unavailable",
+        "state": self._stop_target_tracker.last_state,
         "timestamp": time.monotonic(),
       }
 
-    self._stop_target_key = (selected["kind"], selected["id"])
     distance = float(selected["distance_m"])
-    state = "passed" if distance < -2.0 else ("at_line" if distance <= 1.0 else "approaching")
     return {
       "valid": True,
-      "state": state,
+      "state": "at_line" if distance <= 1.0 else "approaching",
       "target_kind": selected["kind"],
-      "target_id": selected["id"],
+      "target_id": selected.get("id"),
       "distance_m": distance,
-      "lateral_m": float(selected["lateral_m"]),
+      "lateral_m": float(selected.get("lateral_m", 0.0)),
       "approach_way_id": selected.get("approach_way_id"),
       "route_movement": selected.get("route_movement"),
       "route_turn_degrees": selected.get("route_turn_degrees"),

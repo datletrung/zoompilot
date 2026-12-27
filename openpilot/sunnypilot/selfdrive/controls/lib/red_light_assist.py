@@ -7,6 +7,8 @@ target. A positive model acceleration prediction releases the assist immediately
 """
 import numpy as np
 
+from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 RED_LIGHT_BUFFER = 15.0
@@ -46,6 +48,8 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
+    self.map_target_tracker = StopTargetTracker()
+    self.map_target_tracker_time = 0.0
 
   def reset(self):
     self.trigger_time = 0.0
@@ -53,6 +57,8 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
+    self.map_target_tracker.reset()
+    self.map_target_tracker_time = 0.0
 
   def is_assisting(self, model_accel, output_accel):
     """True only while Map Stop Assist actually adds braking beyond the model request."""
@@ -123,7 +129,7 @@ class RedLightAssist:
       if (kind in ("stop_line", "traffic_signals")
           and distance is not None and lateral is not None
           and np.isfinite(distance) and np.isfinite(lateral)
-          and 0.0 < distance <= MAP_STOP_MAX_DISTANCE
+          and -2.0 < distance <= MAP_STOP_MAX_DISTANCE
           and lateral <= MAP_STOP_LATERAL_TOLERANCE):
         if kind == "traffic_signals":
           # Prefer a nearby physical stop-line way over its signal node.
@@ -172,6 +178,62 @@ class RedLightAssist:
       return distance, confirmed, buffer
     return None, confirmed, RED_LIGHT_BUFFER
 
+  def _track_map_stop_target(self, map_features, map_stop_target, v_ego):
+    """Keep one mapped target alive when mapsd temporarily loses its candidate."""
+    candidates_by_key = {}
+
+    def add_candidate(candidate):
+      if not isinstance(candidate, dict):
+        return
+      kind = candidate.get("target_kind", candidate.get("kind"))
+      if kind not in ("stop_line", "traffic_signals"):
+        return
+      try:
+        distance = float(candidate.get("distance_m"))
+        lateral = abs(float(candidate.get("lateral_m", 0.0)))
+      except (TypeError, ValueError, OverflowError, AttributeError):
+        return
+      if (not np.isfinite(distance) or not np.isfinite(lateral)
+          or distance > MAP_STOP_MAX_DISTANCE or lateral > MAP_STOP_LATERAL_TOLERANCE):
+        return
+      item = {
+        "kind": kind,
+        "id": candidate.get("target_id", candidate.get("id")),
+        "distance_m": distance,
+        "lateral_m": lateral,
+        "approach_way_id": candidate.get("approach_way_id"),
+        "route_movement": candidate.get("route_movement"),
+        "route_turn_degrees": candidate.get("route_turn_degrees"),
+      }
+      candidates_by_key[(kind, item["id"])] = item
+
+    add_candidate(map_stop_target)
+    for feature in map_features or []:
+      add_candidate(feature)
+
+    self.map_target_tracker_time += self.dt
+    tracked = self.map_target_tracker.update(
+      list(candidates_by_key.values()), v_ego, now=self.map_target_tracker_time,
+    )
+    if tracked is None:
+      return None
+    return {
+      "target_kind": tracked["kind"],
+      "target_id": tracked.get("id"),
+      "distance_m": tracked["distance_m"],
+      "lateral_m": tracked.get("lateral_m", 0.0),
+      "approach_way_id": tracked.get("approach_way_id"),
+      "route_movement": tracked.get("route_movement"),
+      "route_turn_degrees": tracked.get("route_turn_degrees"),
+    }
+
+  def _release_assist(self):
+    """Release map braking without forgetting the target before it is passed."""
+    self.trigger_time = 0.0
+    self.off_cnt = 0
+    self.active = False
+    self.a_out = 0.0
+
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
              map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL,
              min_latch_time=MODEL_SLOWING_MIN_LATCH_TIME):
@@ -180,11 +242,16 @@ class RedLightAssist:
       self.reset()
       return a_model
 
-    # A green-light acceleration prediction belongs to the model. Do not fade
-    # the map brake out over multiple frames: release it in this same planner tick.
+    tracked_map_target = self._track_map_stop_target(
+      map_features, map_stop_target, v_ego,
+    )
+
+    # Release braking immediately on a green-light acceleration prediction, but
+    # retain the physical stop target until the car stops or passes it.
     if (a_model > MODEL_ACCEL_RELEASE_MIN
         or self.model_predicts_acceleration(model.velocity.x, v_ego)):
-      self.reset()
+      self._release_assist()
+      self.last_map_confirmed = tracked_map_target is not None
       return a_model
 
     try:
@@ -212,10 +279,10 @@ class RedLightAssist:
     mapped_buffer = RED_LIGHT_BUFFER
     if allowed:
       mapped_stop, self.last_map_confirmed, mapped_buffer = self._map_stop_distance(
-        map_features, map_stop_target,
+        [], tracked_map_target,
       )
     else:
-      self.last_map_confirmed = False
+      self.last_map_confirmed = tracked_map_target is not None
 
     model_decel = self.model_predicted_deceleration(model.velocity.x, v_ego) if allowed else 0.0
     map_stop_requested = mapped_stop is not None and model_decel >= min_model_decel
@@ -239,7 +306,7 @@ class RedLightAssist:
 
     target = 0.0
     if map_stop_requested and mapped_stop is not None:
-      distance_to_target = max(mapped_stop - mapped_buffer, 0.5 * mapped_stop)
+      distance_to_target = max(0.0, mapped_stop - mapped_buffer, 0.5 * mapped_stop)
       required_decel = float(np.clip(
         v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)),
         0.0, RED_LIGHT_A_MAX,

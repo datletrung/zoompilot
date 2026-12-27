@@ -1,5 +1,6 @@
 """Road-relative matching of OSM stop controls for map-assisted stopping."""
 import math
+import time
 
 import numpy as np
 
@@ -13,6 +14,10 @@ ROUTE_HEADING_MAX_ERROR_DEG = 65.0
 ROUTE_TURN_SAMPLE_DISTANCE_M = 8.0
 ROUTE_TURN_MIN_DEGREES = 25.0
 SIGNAL_TO_STOP_LINE_SWITCH_MARGIN_M = 30.0
+STOP_TARGET_STOPPED_SPEED_MPS = 0.35
+STOP_TARGET_STOPPED_HOLD_SECONDS = 0.5
+STOP_TARGET_PASSED_DISTANCE_M = -2.0
+STOP_TARGET_MAX_REANCHOR_CORRECTION_MPS = 3.0
 
 
 def _geo_to_local(point, origin):
@@ -446,3 +451,177 @@ def select_stop_target(candidates, current_key=None):
     if better_lines:
       return min(better_lines, key=lambda item: item["distance_m"])
   return nearest
+
+class StopTargetTracker:
+  """Latch one mapped stop through target dropouts and noisy distance updates."""
+
+  def __init__(self):
+    self.target = None
+    self.target_keys = set()
+    self.completed_keys = set()
+    self.last_update_time = None
+    self.last_speed_mps = 0.0
+    self.stopped_since = None
+    self.last_state = "unavailable"
+
+  def reset(self):
+    self.target = None
+    self.target_keys.clear()
+    self.completed_keys.clear()
+    self.last_update_time = None
+    self.last_speed_mps = 0.0
+    self.stopped_since = None
+    self.last_state = "unavailable"
+
+  @staticmethod
+  def _key(item):
+    return item.get("kind"), item.get("id")
+
+  @staticmethod
+  def _distance(item):
+    try:
+      distance = float(item.get("distance_m"))
+    except (TypeError, ValueError, OverflowError, AttributeError):
+      return None
+    return distance if math.isfinite(distance) else None
+
+  @staticmethod
+  def _same_approach(first, second):
+    first_way = first.get("approach_way_id")
+    second_way = second.get("approach_way_id")
+    return first_way is not None and first_way == second_way
+
+  @staticmethod
+  def _copy(item):
+    return dict(item)
+
+  def _complete_target(self, state):
+    if self.target is not None:
+      self.target_keys.add(self._key(self.target))
+      self.completed_keys.update(self.target_keys)
+    self.target = None
+    self.target_keys.clear()
+    self.last_state = state
+
+  def _smooth_measurement(self, candidate, dt):
+    """Correct dead-reckoning gradually instead of accepting a sudden map jump."""
+    predicted = self._distance(self.target)
+    measured = self._distance(candidate)
+    if predicted is None or measured is None:
+      return self._copy(candidate)
+    correction_limit = max(0.05, STOP_TARGET_MAX_REANCHOR_CORRECTION_MPS * dt)
+    correction = float(np.clip(measured - predicted, -correction_limit, correction_limit))
+    updated = self._copy(candidate)
+    updated["distance_m"] = predicted + correction
+    return updated
+
+  def update(self, candidates, speed_mps, now=None):
+    """Return the latched target until the car stops or has passed that target."""
+    if now is None:
+      now = time.monotonic()
+    try:
+      now = float(now)
+      speed = float(speed_mps)
+    except (TypeError, ValueError, OverflowError):
+      now = time.monotonic()
+      speed = 0.0
+    if not math.isfinite(now):
+      now = time.monotonic()
+    if not math.isfinite(speed):
+      speed = 0.0
+    speed = max(0.0, speed)
+
+    dt = 0.0 if self.last_update_time is None else max(0.0, now - self.last_update_time)
+    travelled = 0.5 * (self.last_speed_mps + speed) * dt
+    if self.target is not None:
+      distance = self._distance(self.target)
+      if distance is not None:
+        self.target["distance_m"] = distance - travelled
+
+    self.last_update_time = now
+    self.last_speed_mps = speed
+
+    stopped = speed <= STOP_TARGET_STOPPED_SPEED_MPS
+    if stopped:
+      if self.stopped_since is None:
+        self.stopped_since = now
+    else:
+      self.stopped_since = None
+
+    valid_candidates = []
+    for item in candidates or ():
+      if not isinstance(item, dict) or item.get("kind") not in ("stop_line", "traffic_signals"):
+        continue
+      if self._distance(item) is None:
+        continue
+      valid_candidates.append(item)
+
+    if self.target is not None:
+      current_key = self._key(self.target)
+      self.target_keys.add(current_key)
+
+      exact = next((item for item in valid_candidates if self._key(item) == current_key), None)
+      if exact is not None:
+        self.target = self._smooth_measurement(exact, dt)
+
+      # Track both OSM representations of the same intersection when they are
+      # simultaneously visible. A later dropout of either representation must
+      # not allow the other one to relatch as a new stop.
+      current_kind = self.target.get("kind")
+      for item in valid_candidates:
+        if item.get("kind") == current_kind or not self._same_approach(self.target, item):
+          continue
+        line = self.target if current_kind == "stop_line" else item
+        signal = item if current_kind == "stop_line" else self.target
+        line_distance = self._distance(line)
+        signal_distance = self._distance(signal)
+        if (line_distance is not None and signal_distance is not None
+            and 0.0 <= signal_distance - line_distance <= SIGNAL_TO_STOP_LINE_SWITCH_MARGIN_M):
+          self.target_keys.add(self._key(item))
+
+      # A physical stop-line way is a better braking reference than the signal
+      # node, but only when it belongs to the same incoming road and is closer.
+      if current_kind == "traffic_signals":
+        stop_lines = [
+          item for item in valid_candidates
+          if item.get("kind") == "stop_line"
+          and self._same_approach(self.target, item)
+          and 0.0 <= self._distance(self.target) - self._distance(item)
+          <= SIGNAL_TO_STOP_LINE_SWITCH_MARGIN_M
+        ]
+        if stop_lines:
+          selected_line = min(stop_lines, key=lambda item: self._distance(item))
+          self.target = self._copy(selected_line)
+          self.target_keys.add(self._key(selected_line))
+
+      distance = self._distance(self.target)
+      if distance is None or distance <= STOP_TARGET_PASSED_DISTANCE_M:
+        self._complete_target("passed")
+        return None
+
+      if (stopped and self.stopped_since is not None
+          and now - self.stopped_since >= STOP_TARGET_STOPPED_HOLD_SECONDS):
+        self._complete_target("stopped")
+        return None
+
+      self.last_state = "at_line" if distance <= 1.0 else "approaching"
+      return self._copy(self.target)
+
+    if stopped:
+      self.last_state = "stopped" if self.stopped_since is not None else "unavailable"
+      return None
+
+    upcoming = [
+      item for item in valid_candidates
+      if self._distance(item) >= 0.0 and self._key(item) not in self.completed_keys
+    ]
+    selected = select_stop_target(upcoming)
+    if selected is None:
+      self.last_state = "unavailable"
+      return None
+
+    self.target = self._copy(selected)
+    self.target_keys = {self._key(selected)}
+    self.last_state = "at_line" if self._distance(self.target) <= 1.0 else "approaching"
+    return self._copy(self.target)
+

@@ -324,3 +324,85 @@ def test_oneway_road_is_not_matched_against_its_allowed_direction():
   assert project_stop_features_on_roads(
     [road], [signal], 0.0005, 0.0, 270.0,
   ) is None
+
+
+
+class TestStopTargetTracker:
+  @staticmethod
+  def target(distance=100.0, target_id=7, kind="traffic_signals", approach=10):
+    return {
+      "kind": kind, "id": target_id, "distance_m": distance,
+      "lateral_m": 0.0, "approach_way_id": approach,
+    }
+
+  def test_target_survives_temporary_candidate_dropout(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    assert tracker.update([self.target()], 10.0, now=0.0)["distance_m"] == 100.0
+    tracked = tracker.update([], 10.0, now=1.0)
+    assert tracked["id"] == 7
+    assert tracked["distance_m"] == pytest.approx(90.0)
+
+  def test_new_intersection_cannot_replace_latched_target(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    tracker.update([self.target()], 10.0, now=0.0)
+    tracked = tracker.update([self.target(20.0, 8, approach=20)], 10.0, now=1.0)
+    assert tracked["id"] == 7
+    assert tracked["distance_m"] == pytest.approx(90.0)
+
+  def test_same_target_reacquisition_is_smoothed_not_allowed_to_jump(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    tracker.update([self.target()], 10.0, now=0.0)
+    tracked = tracker.update([self.target(80.0)], 10.0, now=1.0)
+    # One second of travel predicts 90 m; a noisy 80 m measurement can only
+    # correct by the configured 3 m/s rather than creating a 10 m jump.
+    assert tracked["distance_m"] == pytest.approx(87.0)
+
+  def test_signal_is_promoted_to_stop_line_on_same_approach(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    tracker.update([self.target(120.0)], 10.0, now=0.0)
+    tracked = tracker.update(
+      [self.target(100.0, 99, kind="stop_line")], 10.0, now=1.0,
+    )
+    assert tracked["kind"] == "stop_line"
+    assert tracked["id"] == 99
+
+  def test_cross_approach_stop_line_does_not_replace_signal(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    tracker.update([self.target(120.0)], 10.0, now=0.0)
+    tracked = tracker.update(
+      [self.target(90.0, 99, kind="stop_line", approach=20)], 10.0, now=1.0,
+    )
+    assert tracked["kind"] == "traffic_signals"
+    assert tracked["id"] == 7
+
+  def test_target_completes_after_stopped_debounce_and_does_not_relatch(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    target = self.target(5.0)
+    tracker.update([target], 2.0, now=0.0)
+    assert tracker.update([target], 0.0, now=1.0) is not None
+    assert tracker.update([target], 0.0, now=1.6) is None
+    assert tracker.target is None
+    assert ("traffic_signals", 7) in tracker.completed_keys
+    assert tracker.update([target], 5.0, now=1.7) is None
+
+  def test_target_completes_after_being_passed(self):
+    from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
+
+    tracker = StopTargetTracker()
+    tracker.update([self.target(10.0)], 10.0, now=0.0)
+    assert tracker.update([], 10.0, now=1.0) is not None
+    assert tracker.update([], 10.0, now=1.3) is None
+    assert tracker.target is None
+    assert tracker.last_state == "passed"

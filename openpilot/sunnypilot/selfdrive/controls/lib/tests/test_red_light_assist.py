@@ -266,3 +266,60 @@ class TestMapStopReleaseAndBraking:
     run_frames(rla, make_model(v_ego=30.0, decel=1.2), 50,
                v_ego=30.0, target=signal(1.0))
     assert rla.a_out == pytest.approx(-RED_LIGHT_A_MAX)
+
+
+
+class TestLatchedMapTarget:
+  def test_selected_target_survives_mapsd_dropout(self):
+    rla = RedLightAssist()
+    model = make_model(decel=1.2)
+    target = {
+      "target_kind": "traffic_signals", "target_id": 7,
+      "distance_m": 100.0, "lateral_m": 0.0, "approach_way_id": 10,
+    }
+    rla.update(model, 20.0, 0.0, False, False, map_stop_target=target)
+    before = rla.map_target_tracker.target["distance_m"]
+    rla.update(model, 20.0, 0.0, False, False, map_stop_target=None, map_features=[])
+    assert rla.map_target_tracker.target["id"] == 7
+    assert rla.map_target_tracker.target["distance_m"] < before
+    assert rla.last_map_confirmed
+
+  def test_different_intersection_cannot_replace_latched_target(self):
+    rla = RedLightAssist()
+    model = make_model(decel=1.2)
+    first = {
+      "target_kind": "traffic_signals", "target_id": 7,
+      "distance_m": 100.0, "lateral_m": 0.0, "approach_way_id": 10,
+    }
+    second = {
+      "target_kind": "traffic_signals", "target_id": 8,
+      "distance_m": 20.0, "lateral_m": 0.0, "approach_way_id": 20,
+    }
+    rla.update(model, 20.0, 0.0, False, False, map_stop_target=first)
+    rla.update(model, 20.0, 0.0, False, False, map_stop_target=second)
+    assert rla.map_target_tracker.target["id"] == 7
+
+  def test_green_acceleration_releases_braking_without_forgetting_target(self):
+    rla = RedLightAssist()
+    slowing = make_model(decel=1.2)
+    target = {
+      "target_kind": "traffic_signals", "target_id": 7,
+      "distance_m": 100.0, "lateral_m": 0.0, "approach_way_id": 10,
+    }
+    rla.update(slowing, 20.0, 0.0, False, False, map_stop_target=target)
+    rla.update(make_model(decel=-0.6), 20.0, 0.0, False, False, map_stop_target=None)
+    assert rla.map_target_tracker.target["id"] == 7
+    assert not rla.active
+
+  def test_target_tracker_releases_after_vehicle_stops(self):
+    rla = RedLightAssist()
+    target = {
+      "target_kind": "traffic_signals", "target_id": 7,
+      "distance_m": 5.0, "lateral_m": 0.0, "approach_way_id": 10,
+    }
+    model = make_model(decel=1.2)
+    rla.update(model, 2.0, 0.0, False, False, map_stop_target=target)
+    for _ in range(14):
+      rla.update(make_model(v_ego=0.0), 0.0, 0.0, False, False, map_stop_target=target)
+    assert rla.map_target_tracker.target is None
+    assert ("traffic_signals", 7) in rla.map_target_tracker.completed_keys
