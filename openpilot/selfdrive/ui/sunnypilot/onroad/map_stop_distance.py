@@ -146,6 +146,9 @@ class MapStopDistanceRenderer(Widget):
     label_size = int(28 * scale)
     distance_size = int(52 * scale)
     label_width = measure_text_cached(self._font_demi, label, label_size).x
+    max_label_width = width - 24
+    if label_width > max_label_width:
+      label_size = int(label_size * max_label_width / label_width)
     self._draw_centered(self._font_demi, label, label_size, x + width / 2, y + 30 * (height / 104.0), secondary)
 
     distance_color = accent if target["state"] == "at_line" else rl.WHITE
