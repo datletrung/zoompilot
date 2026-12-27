@@ -8,6 +8,7 @@ import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import BlindSpotIndicators
+from openpilot.selfdrive.ui.sunnypilot.onroad.map_stop_distance import MapStopDistanceRenderer
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 
@@ -15,11 +16,13 @@ class HudRendererSP(HudRenderer):
   def __init__(self):
     super().__init__()
     self.blind_spot_indicators = BlindSpotIndicators()
+    self.map_stop_distance_renderer = MapStopDistanceRenderer()
     self._sp_engaged: bool = False
 
   def _update_state(self) -> None:
     super()._update_state()
     self.blind_spot_indicators.update()
+    self.map_stop_distance_renderer.update()
 
     sp_engaged = ui_state.engaged
     if sp_engaged != self._sp_engaged:
@@ -29,6 +32,7 @@ class HudRendererSP(HudRenderer):
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
     self.blind_spot_indicators.render(rect)
+    self.map_stop_distance_renderer.render(rect)
 
   def left_blind_spot_detected(self) -> bool:
     return self.blind_spot_indicators.left_detected

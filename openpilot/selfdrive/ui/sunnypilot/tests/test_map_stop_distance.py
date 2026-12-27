@@ -1,0 +1,82 @@
+import json
+
+import pytest
+
+from openpilot.selfdrive.ui.sunnypilot.onroad.map_stop_distance import (
+  STOP_TARGET_MAX_AGE,
+  format_stop_distance,
+  parse_stop_target,
+)
+
+
+def target_payload(**overrides):
+  payload = {
+    "valid": True,
+    "state": "approaching",
+    "target_kind": "traffic_signals",
+    "distance_m": 180.0,
+    "lateral_m": 0.0,
+    "timestamp": 99.5,
+  }
+  payload.update(overrides)
+  return json.dumps(payload)
+
+
+class TestParseStopTarget:
+  def test_parses_a_fresh_traffic_light_target(self):
+    result = parse_stop_target(target_payload(), now=100.0)
+    assert result == {
+      "kind": "traffic_signals",
+      "label": "TRAFFIC LIGHT",
+      "state": "approaching",
+      "distance_m": 180.0,
+    }
+
+  @pytest.mark.parametrize("kind,label", [
+    ("stop_line", "STOP LINE"),
+    ("stop", "STOP SIGN"),
+    ("give_way", "YIELD SIGN"),
+  ])
+  def test_labels_other_mapped_controls(self, kind, label):
+    result = parse_stop_target(target_payload(target_kind=kind), now=100.0)
+    assert result["label"] == label
+
+  def test_at_line_is_kept_as_a_distinct_state(self):
+    result = parse_stop_target(target_payload(state="at_line", distance_m=0.5), now=100.0)
+    assert result["state"] == "at_line"
+
+  def test_passed_target_is_hidden(self):
+    assert parse_stop_target(target_payload(state="passed", distance_m=-3.0), now=100.0) is None
+
+  def test_stale_target_is_hidden(self):
+    raw = target_payload(timestamp=100.0 - STOP_TARGET_MAX_AGE - 0.01)
+    assert parse_stop_target(raw, now=100.0) is None
+
+  def test_future_timestamp_is_rejected(self):
+    assert parse_stop_target(target_payload(timestamp=100.1), now=100.0) is None
+
+  @pytest.mark.parametrize("overrides", [
+    {"valid": False},
+    {"target_kind": "unknown"},
+    {"distance_m": 0.0},
+    {"distance_m": 250.1},
+    {"lateral_m": 12.1},
+    {"distance_m": float("nan")},
+    {"lateral_m": float("inf")},
+  ])
+  def test_invalid_target_is_hidden(self, overrides):
+    raw = target_payload(**overrides)
+    assert parse_stop_target(raw, now=100.0) is None
+
+  def test_malformed_json_is_rejected(self):
+    assert parse_stop_target("{", now=100.0) is None
+
+
+class TestFormatStopDistance:
+  def test_metric_distance(self):
+    assert format_stop_distance(247.0, True) == "250 m"
+    assert format_stop_distance(1240.0, True) == "1.2 km"
+
+  def test_imperial_distance(self):
+    assert format_stop_distance(100.0, False) == "350 ft"
+    assert format_stop_distance(2000.0, False) == "1.2 mi"
