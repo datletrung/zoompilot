@@ -7,43 +7,49 @@ target. A positive model acceleration prediction releases the assist immediately
 """
 import numpy as np
 
+from opendbc.car.interfaces import ACCEL_MIN
 from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
 
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 RED_LIGHT_BUFFER = 15.0
-RED_LIGHT_A_MAX = 2.5
+# Match the planner's lower acceleration clamp. LongControl applies the vehicle
+# interface's current PID acceleration limits again before commanding actuators.
+RED_LIGHT_A_MAX = abs(ACCEL_MIN)
 RED_LIGHT_A_MIN = 0.3
 V_MIN = 6.0
-J_IN = 1.5
 J_OUT = 2.5
 OFF_FRAMES = 10
 MAP_STOP_LATERAL_TOLERANCE = 12.0
 MAP_STOP_MAX_DISTANCE = 250.0
 
-# Use a nearer prediction window than the old 2–3 second window. This makes
-# map-stop activation and release follow the model's current intent sooner.
 MODEL_SLOWING_EARLY_WINDOW = 0.5
 MODEL_SLOWING_LATE_WINDOW_START = 1.0
 MODEL_SLOWING_LOOKAHEAD = 2.0
-MODEL_SLOWING_MIN_DECEL = 1.0  # m/s^2; persisted as RedLightAssistMinDecel
+MODEL_SLOWING_MIN_DECEL = 1.0
 MODEL_SLOWING_MIN_DECEL_MIN = 0.2
 MODEL_SLOWING_MIN_DECEL_MAX = 2.5
-MODEL_SLOWING_MIN_LATCH_TIME = 0.5  # seconds the trigger must persist before braking
-MODEL_SLOWING_MIN_LATCH_TIME_MIN = 0.1
-MODEL_SLOWING_MIN_LATCH_TIME_MAX = 2.0
-MODEL_ACCEL_RELEASE_MIN = 0.05  # m/s^2; a positive model action releases map braking
-MODEL_ACCEL_RELEASE_SPEED_DELTA = 0.3  # m/s over the prediction window
-ASSIST_OUTPUT_EPSILON = 0.01  # m/s^2 below the model request to count as active braking
+MODEL_ACCEL_RELEASE_MIN = 0.05
+MODEL_ACCEL_RELEASE_SPEED_DELTA = 0.3
+ASSIST_OUTPUT_EPSILON = 0.01
 MAP_STOP_LINE_BUFFER = 2.0
 MAP_TRAFFIC_SIGNAL_BUFFER = 5.0
 MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN = 30.0
+
+MODEL_STOP_SPEED_THRESHOLD = 0.75
+MODEL_STOP_STABLE_SPEED = 1.5
+MODEL_STOP_STABLE_DURATION = 0.5
+MODEL_STOP_BEFORE_LINE_TOLERANCE = 15.0
+MODEL_STOP_AFTER_LINE_TOLERANCE = 5.0
+MODEL_STOP_PROJECTION_BEFORE_TOLERANCE = 20.0
+MODEL_STOP_PROJECTION_AFTER_TOLERANCE = 40.0
+MODEL_CURVE_LATERAL_ACCEL_THRESHOLD = 1.0
+MODEL_CURVE_CHECK_LOOKAHEAD = 3.5
 
 
 class RedLightAssist:
   def __init__(self, dt=0.05):
     self.dt = dt
-    self.trigger_time = 0.0
     self.off_cnt = 0
     self.active = False
     self.a_out = 0.0
@@ -52,7 +58,6 @@ class RedLightAssist:
     self.map_target_tracker_time = 0.0
 
   def reset(self):
-    self.trigger_time = 0.0
     self.off_cnt = 0
     self.active = False
     self.a_out = 0.0
@@ -114,6 +119,123 @@ class RedLightAssist:
       return False
     initial_speed, future_speed, _ = windows
     return future_speed - initial_speed >= MODEL_ACCEL_RELEASE_SPEED_DELTA
+
+  @staticmethod
+  def _model_stop_position(model, velocity, times):
+    """Return the first stable near-zero-speed position in the model trajectory."""
+    try:
+      position = np.asarray(model.position.x, dtype=float)
+    except (TypeError, ValueError, AttributeError):
+      return None
+
+    n = min(len(position), len(velocity), len(times))
+    if n < 5:
+      return None
+    position, velocity, times = position[:n], velocity[:n], times[:n]
+    if not (np.all(np.isfinite(position)) and np.all(np.isfinite(velocity))
+            and np.all(np.isfinite(times))):
+      return None
+
+    stop_indices = np.flatnonzero(
+      (times >= MODEL_STOP_STABLE_DURATION) & (velocity <= MODEL_STOP_SPEED_THRESHOLD)
+    )
+    for idx in stop_indices:
+      stable_end = np.searchsorted(times, times[idx] + MODEL_STOP_STABLE_DURATION, side="left")
+      if stable_end < n and np.max(velocity[idx:stable_end + 1]) <= MODEL_STOP_STABLE_SPEED:
+        if np.max(velocity[idx:]) <= MODEL_STOP_STABLE_SPEED:
+          return float(position[idx])
+    return None
+
+  @staticmethod
+  def _max_predicted_lateral_acceleration(model, velocity, times):
+    """Estimate path lateral acceleration from the model's predicted x/y trajectory."""
+    try:
+      x = np.asarray(model.position.x, dtype=float)
+      y = np.asarray(model.position.y, dtype=float)
+    except (TypeError, ValueError, AttributeError):
+      return 0.0
+
+    n = min(len(x), len(y), len(velocity), len(times))
+    if n < 5:
+      return 0.0
+    x, y, velocity, times = x[:n], y[:n], velocity[:n], times[:n]
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y))
+            and np.all(np.isfinite(velocity)) and np.all(np.isfinite(times))):
+      return 0.0
+    if np.any(np.diff(times) <= 0.0):
+      return 0.0
+
+    dx = np.gradient(x, times)
+    dy = np.gradient(y, times)
+    ddx = np.gradient(dx, times)
+    ddy = np.gradient(dy, times)
+    path_speed = np.sqrt(dx * dx + dy * dy)
+    curvature = np.abs(dx * ddy - dy * ddx) / np.maximum(path_speed ** 3, 1e-3)
+    lateral_acceleration = curvature * velocity ** 2
+    mask = ((times >= 0.25) & (times <= MODEL_CURVE_CHECK_LOOKAHEAD)
+            & (velocity >= V_MIN * 0.5))
+    return float(np.max(lateral_acceleration[mask])) if np.any(mask) else 0.0
+
+  @classmethod
+  def model_predicts_stop_at_target(cls, model, v_ego, target_distance,
+                                    min_model_decel=MODEL_SLOWING_MIN_DECEL):
+    """Recognize a stop at the mapped line, not a generic curve-related slowdown."""
+    try:
+      target_distance = float(target_distance)
+      min_model_decel = float(min_model_decel)
+      v_ego = float(v_ego)
+      velocity = np.asarray(model.velocity.x, dtype=float)
+      times = np.asarray(ModelConstants.T_IDXS, dtype=float)
+      position = np.asarray(model.position.x, dtype=float)
+    except (TypeError, ValueError, OverflowError, AttributeError):
+      return False
+
+    n = min(len(velocity), len(times), len(position))
+    if (n < 5 or not np.isfinite(target_distance) or not np.isfinite(v_ego)
+        or v_ego < V_MIN):
+      return False
+    velocity, times, position = velocity[:n], times[:n], position[:n]
+    if (not np.all(np.isfinite(velocity)) or not np.all(np.isfinite(times))
+        or not np.all(np.isfinite(position)) or np.any(velocity < 0.0)
+        or np.any(np.diff(times) <= 0.0)):
+      return False
+
+    # A positive model stop decision is the fastest semantic signal. The selected
+    # map target anchors that decision to the current road approach.
+    action = getattr(model, "action", None)
+    if bool(getattr(action, "shouldStop", False)):
+      return True
+
+    target_position = max(0.0, target_distance)
+    predicted_stop_position = cls._model_stop_position(model, velocity, times)
+    if predicted_stop_position is not None:
+      delta = predicted_stop_position - target_position
+      before_tolerance = max(MODEL_STOP_BEFORE_LINE_TOLERANCE, v_ego * 0.75)
+      after_tolerance = max(MODEL_STOP_AFTER_LINE_TOLERANCE, v_ego * 0.25)
+      return -before_tolerance <= delta <= after_tolerance
+
+    deceleration = cls.model_predicted_deceleration(velocity, v_ego)
+    if deceleration < min_model_decel:
+      return False
+
+    windows = cls._model_speed_windows(velocity, v_ego)
+    if windows is None:
+      return False
+    _, future_speed, _ = windows
+    late = (times >= MODEL_SLOWING_LATE_WINDOW_START) & (times <= MODEL_SLOWING_LOOKAHEAD)
+    future_time = float(np.median(times[late]))
+    future_position = float(np.interp(future_time, times, position))
+    projected_stop_position = future_position + future_speed ** 2 / (2.0 * deceleration)
+    delta = projected_stop_position - target_position
+    before_tolerance = max(MODEL_STOP_PROJECTION_BEFORE_TOLERANCE, v_ego)
+    after_tolerance = max(MODEL_STOP_PROJECTION_AFTER_TOLERANCE, v_ego * 2.0)
+    if not (-before_tolerance <= delta <= after_tolerance):
+      return False
+
+    # Generic deceleration plus a curved path is ambiguous. Reject this fallback
+    # when the predicted path needs meaningful lateral acceleration.
+    lateral_acceleration = cls._max_predicted_lateral_acceleration(model, velocity, times)
+    return lateral_acceleration <= MODEL_CURVE_LATERAL_ACCEL_THRESHOLD
 
   @staticmethod
   def _map_stop_distance(map_features, map_stop_target=None):
@@ -229,14 +351,12 @@ class RedLightAssist:
 
   def _release_assist(self):
     """Release map braking without forgetting the target before it is passed."""
-    self.trigger_time = 0.0
     self.off_cnt = 0
     self.active = False
     self.a_out = 0.0
 
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
-             map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL,
-             min_latch_time=MODEL_SLOWING_MIN_LATCH_TIME):
+             map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL):
     """Apply map-based braking only while the model continues to predict slowing."""
     if reset_state or not np.isfinite(v_ego) or not np.isfinite(a_model):
       self.reset()
@@ -264,16 +384,6 @@ class RedLightAssist:
       min_model_decel, MODEL_SLOWING_MIN_DECEL_MIN, MODEL_SLOWING_MIN_DECEL_MAX,
     ))
 
-    try:
-      min_latch_time = float(min_latch_time)
-    except (TypeError, ValueError):
-      min_latch_time = MODEL_SLOWING_MIN_LATCH_TIME
-    if not np.isfinite(min_latch_time):
-      min_latch_time = MODEL_SLOWING_MIN_LATCH_TIME
-    min_latch_time = float(np.clip(
-      min_latch_time, MODEL_SLOWING_MIN_LATCH_TIME_MIN, MODEL_SLOWING_MIN_LATCH_TIME_MAX,
-    ))
-
     allowed = (not lead_present) and v_ego >= V_MIN
     mapped_stop = None
     mapped_buffer = RED_LIGHT_BUFFER
@@ -284,41 +394,32 @@ class RedLightAssist:
     else:
       self.last_map_confirmed = tracked_map_target is not None
 
-    model_decel = self.model_predicted_deceleration(model.velocity.x, v_ego) if allowed else 0.0
-    map_stop_requested = mapped_stop is not None and model_decel >= min_model_decel
+    stop_intent = (
+      allowed and mapped_stop is not None
+      and self.model_predicts_stop_at_target(
+        model, v_ego, mapped_stop - mapped_buffer, min_model_decel,
+      )
+    )
+    distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
+    required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if stop_intent else 0.0
+    map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
 
     if map_stop_requested:
-      self.trigger_time = min(min_latch_time, self.trigger_time + self.dt)
       self.off_cnt = 0
-    else:
-      self.trigger_time = 0.0
-      if self.active:
-        self.off_cnt += 1
-      else:
-        self.off_cnt = 0
-
-    if not self.active and self.trigger_time + 1e-6 >= min_latch_time:
       self.active = True
-      self.a_out = min(a_model, 0.0)
+      # Apply the required deceleration immediately, capped at the planner/car limit.
+      # LongControl enforces the vehicle interface's live PID limits downstream.
+      self.a_out = float(max(ACCEL_MIN, -required_decel))
+    elif self.active:
+      self.off_cnt += 1
 
     if not self.active:
       return a_model
 
-    target = 0.0
-    if map_stop_requested and mapped_stop is not None:
-      distance_to_target = max(0.0, mapped_stop - mapped_buffer, 0.5 * mapped_stop)
-      required_decel = float(np.clip(
-        v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)),
-        0.0, RED_LIGHT_A_MAX,
-      ))
-      if required_decel >= RED_LIGHT_A_MIN:
-        target = -required_decel
-
-    self.a_out = float(np.clip(
-      target,
-      self.a_out - J_IN * self.dt,
-      self.a_out + J_OUT * self.dt,
-    ))
+    if map_stop_requested:
+      self.a_out = float(max(ACCEL_MIN, -required_decel))
+    else:
+      self.a_out = float(min(0.0, self.a_out + J_OUT * self.dt))
 
     if not map_stop_requested and self.off_cnt >= OFF_FRAMES and self.a_out > -0.01:
       self.reset()

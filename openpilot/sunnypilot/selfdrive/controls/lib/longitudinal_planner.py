@@ -38,7 +38,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.roll_in import RollIn
 from openpilot.sunnypilot.selfdrive.controls.lib.stock_gap import StockGap
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
-  MODEL_SLOWING_MIN_DECEL, MODEL_SLOWING_MIN_LATCH_TIME, RedLightAssist,
+  MODEL_SLOWING_MIN_DECEL, RedLightAssist,
 )
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -276,19 +276,12 @@ class LongitudinalPlannerSP:
     except (TypeError, ValueError):
       min_model_decel = MODEL_SLOWING_MIN_DECEL
 
-    try:
-      min_latch_time = float(self.params.get("RedLightAssistMinLatchTime", return_default=True)
-                             or MODEL_SLOWING_MIN_LATCH_TIME)
-    except (TypeError, ValueError):
-      min_latch_time = MODEL_SLOWING_MIN_LATCH_TIME
-
     lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     assisted_accel = self.red_light_assist.update(
       sm['modelV2'], v_ego, a_e2e, lead, reset_state,
       map_features=map_features,
       map_stop_target=map_stop_target,
       min_model_decel=min_model_decel,
-      min_latch_time=min_latch_time,
     )
     self.red_light_assist_active = self.red_light_assist.is_assisting(a_e2e, assisted_accel)
     return assisted_accel
