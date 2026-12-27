@@ -83,9 +83,23 @@ def is_vehicle_moving(v_ego):
   return math.isfinite(speed) and speed > STOP_SPEED_THRESHOLD
 
 
-def should_display_stop_target(target, v_ego, assist_active):
-  """Require a valid target, a moving vehicle, and actual Map Stop Assist braking."""
-  return target is not None and bool(assist_active) and is_vehicle_moving(v_ego)
+def is_turn_maneuver(maneuver_modifier):
+  """Return True when the active navigation instruction represents a turn."""
+  if not isinstance(maneuver_modifier, str):
+    return False
+
+  modifier = maneuver_modifier.lower().replace("-", "").replace("_", "").replace(" ", "")
+  return "left" in modifier or "right" in modifier or "uturn" in modifier
+
+
+def should_display_stop_target(target, v_ego, assist_active, navigation_turn_active=False):
+  """Require a valid target, active braking, movement, and no competing turn instruction."""
+  return (
+    target is not None
+    and bool(assist_active)
+    and not bool(navigation_turn_active)
+    and is_vehicle_moving(v_ego)
+  )
 
 
 def format_stop_distance(meters, is_metric):
@@ -117,9 +131,20 @@ class MapStopDistanceRenderer(Widget):
       ui_state.received_since_started("longitudinalPlanSP")
       and ui_state.sm["longitudinalPlanSP"].redLightAssistActive
     )
+
+    # Yield the Map Stop HUD to the stock navigation turn indicator.
+    navigation_turn_active = (
+      ui_state.sm.valid["navInstruction"]
+      and ui_state.sm.alive["navInstruction"]
+      and is_turn_maneuver(ui_state.sm["navInstruction"].maneuverModifier)
+    )
+
     target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
     self._target = target if should_display_stop_target(
-      target, ui_state.sm["carState"].vEgo, assist_active,
+      target,
+      ui_state.sm["carState"].vEgo,
+      assist_active,
+      navigation_turn_active,
     ) else None
 
   def _render(self, rect: rl.Rectangle):

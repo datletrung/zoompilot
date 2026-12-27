@@ -6,6 +6,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.map_stop_distance import (
   STOP_SPEED_THRESHOLD,
   STOP_TARGET_MAX_AGE,
   format_stop_distance,
+  is_turn_maneuver,
   is_vehicle_moving,
   parse_stop_target,
   should_display_stop_target,
@@ -104,6 +105,38 @@ class TestDisplayGate:
 
   def test_missing_target_is_never_shown(self):
     assert not should_display_stop_target(None, 15.0, True)
+
+
+class TestNavigationPriority:
+  @pytest.mark.parametrize("modifier", [
+    "left",
+    "right",
+    "slight left",
+    "slight right",
+    "sharp left",
+    "sharp right",
+    "u-turn",
+    "uturn",
+  ])
+  def test_turn_maneuvers_are_detected(self, modifier):
+    assert is_turn_maneuver(modifier)
+
+  @pytest.mark.parametrize("modifier", [
+    "",
+    "straight",
+    "none",
+    None,
+  ])
+  def test_non_turn_maneuvers_are_not_detected(self, modifier):
+    assert not is_turn_maneuver(modifier)
+
+  def test_navigation_turn_hides_map_stop(self):
+    target = parse_stop_target(target_payload(), now=100.0)
+    assert not should_display_stop_target(target, 15.0, True, navigation_turn_active=True)
+
+  def test_straight_navigation_does_not_hide_map_stop(self):
+    target = parse_stop_target(target_payload(), now=100.0)
+    assert should_display_stop_target(target, 15.0, True, navigation_turn_active=False)
 
 
 class TestFormatStopDistance:
