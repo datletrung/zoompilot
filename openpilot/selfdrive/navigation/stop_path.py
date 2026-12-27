@@ -7,6 +7,11 @@ EARTH_RADIUS_M = 6371008.8
 ROAD_MATCH_MAX_LATERAL_M = 15.0
 ROAD_MATCH_MAX_HEADING_ERROR_DEG = 55.0
 FEATURE_MATCH_MAX_LATERAL_M = 12.0
+OFF_WAY_SIGN_MATCH_MAX_LATERAL_M = 4.0
+ROUTE_MATCH_MAX_LATERAL_M = 25.0
+ROUTE_HEADING_MAX_ERROR_DEG = 65.0
+ROUTE_TURN_SAMPLE_DISTANCE_M = 8.0
+ROUTE_TURN_MIN_DEGREES = 25.0
 SIGNAL_TO_STOP_LINE_SWITCH_MARGIN_M = 30.0
 
 
@@ -18,6 +23,168 @@ def _geo_to_local(point, origin):
   east = (longitude - origin_longitude) * scale * math.cos(math.radians(origin_latitude))
   north = (latitude - origin_latitude) * scale
   return np.asarray((east, north), dtype=np.float64)
+
+
+def _compass_bearing(value):
+  """Parse a cardinal or numeric OSM direction as a compass bearing."""
+  if value is None:
+    return None
+  text = str(value).strip().upper()
+  cardinal = {
+    "N": 0.0, "NNE": 22.5, "NE": 45.0, "ENE": 67.5,
+    "E": 90.0, "ESE": 112.5, "SE": 135.0, "SSE": 157.5,
+    "S": 180.0, "SSW": 202.5, "SW": 225.0, "WSW": 247.5,
+    "W": 270.0, "WNW": 292.5, "NW": 315.0, "NNW": 337.5,
+  }
+  if text in cardinal:
+    return cardinal[text]
+  try:
+    bearing = float(text)
+  except (TypeError, ValueError, OverflowError):
+    return None
+  return bearing % 360.0 if math.isfinite(bearing) else None
+
+
+def _angle_difference(a, b):
+  """Smallest signed clockwise angle from bearing b to bearing a."""
+  return (float(a) - float(b) + 180.0) % 360.0 - 180.0
+
+
+def _route_context(route, origin, gps_bearing):
+  """Find the route segment near the vehicle that agrees with current travel heading."""
+  if route is None:
+    return None
+  try:
+    coordinates = np.asarray(route, dtype=np.float64)
+  except (TypeError, ValueError):
+    return None
+  if (coordinates.ndim != 2 or coordinates.shape[1] != 2 or len(coordinates) < 2
+      or not np.isfinite(coordinates).all()):
+    return None
+  if (np.any(coordinates[:, 0] < -180.0) or np.any(coordinates[:, 0] > 180.0)
+      or np.any(coordinates[:, 1] < -90.0) or np.any(coordinates[:, 1] > 90.0)):
+    return None
+
+  points = np.asarray([_geo_to_local(point, origin) for point in coordinates], dtype=np.float64)
+  vectors = np.diff(points, axis=0)
+  lengths = np.linalg.norm(vectors, axis=1)
+  if not np.isfinite(lengths).all():
+    return None
+
+  gps_angle = math.radians(float(gps_bearing))
+  gps_heading = np.asarray((math.sin(gps_angle), math.cos(gps_angle)))
+  min_alignment = math.cos(math.radians(ROUTE_HEADING_MAX_ERROR_DEG))
+  cumulative = np.r_[0.0, np.cumsum(lengths)]
+  best = None
+
+  for index, (vector, length) in enumerate(zip(vectors, lengths)):
+    if length <= 1.0:
+      continue
+    tangent = vector / length
+    alignment = float(np.dot(tangent, gps_heading))
+    if alignment < min_alignment:
+      continue
+    fraction = float(np.clip(-np.dot(points[index], vector) / (length * length), 0.0, 1.0))
+    nearest = points[index] + fraction * vector
+    lateral = float(np.linalg.norm(nearest))
+    if lateral > ROUTE_MATCH_MAX_LATERAL_M:
+      continue
+    ego_offset = float(np.dot(nearest, gps_heading))
+    heading = math.degrees(math.atan2(float(vector[0]), float(vector[1]))) % 360.0
+    score = lateral + (1.0 - alignment) * 5.0
+    if best is None or score < best["score"]:
+      best = {
+        "points": points,
+        "lengths": lengths,
+        "cumulative": cumulative,
+        "progress": float(cumulative[index] + fraction * length),
+        "ego_offset_m": ego_offset,
+        "bearing": heading,
+        "score": score,
+      }
+  return best
+
+
+def _bearing_at_station(path, station):
+  """Return the forward bearing of a polyline at a distance along it."""
+  if len(path) < 2:
+    return None
+  lengths = np.linalg.norm(np.diff(path, axis=0), axis=1)
+  usable = np.flatnonzero(lengths > 1.0)
+  if not len(usable):
+    return None
+  cumulative = np.r_[0.0, np.cumsum(lengths)]
+  index = int(np.searchsorted(cumulative, max(0.0, float(station)), side="right") - 1)
+  index = min(max(index, 0), len(lengths) - 1)
+  if lengths[index] <= 1.0:
+    index = int(usable[np.argmin(np.abs(usable - index))])
+  vector = path[index + 1] - path[index]
+  return math.degrees(math.atan2(float(vector[0]), float(vector[1]))) % 360.0
+
+
+def _route_bearing_at_station(context, station):
+  if context is None:
+    return None
+  lengths = context["lengths"]
+  if not len(lengths):
+    return None
+  index = int(np.searchsorted(context["cumulative"], max(0.0, float(station)), side="right") - 1)
+  index = min(max(index, 0), len(lengths) - 1)
+  if lengths[index] <= 1.0:
+    return None
+  vector = context["points"][index + 1] - context["points"][index]
+  return math.degrees(math.atan2(float(vector[0]), float(vector[1]))) % 360.0
+
+
+def _route_movement(route_context, path, feature_station, distance_m):
+  """Classify the route's movement at a mapped stop, when route geometry is usable."""
+  if route_context is None:
+    return None, None
+  # Use the approach tangent just before the stop location, not the outgoing
+  # segment that may already bend through the intersection.
+  incoming = _bearing_at_station(path, max(0.0, feature_station - 3.0))
+  route_station = (
+    route_context["progress"]
+    + max(0.0, float(distance_m) - route_context["ego_offset_m"])
+    + ROUTE_TURN_SAMPLE_DISTANCE_M
+  )
+  outgoing = _route_bearing_at_station(route_context, route_station)
+  if incoming is None or outgoing is None:
+    return None, None
+
+  turn = _angle_difference(outgoing, incoming)
+  if abs(turn) < ROUTE_TURN_MIN_DEGREES:
+    return "straight", float(turn)
+  return ("right" if turn > 0.0 else "left"), float(turn)
+
+
+def _feature_direction_matches(feature, road, travel_bearing):
+  """Check OSM direction tags against the selected, travel-oriented road way."""
+  tags = feature.get("tags") or {}
+  direction = tags.get("traffic_signals:direction")
+  if direction is None:
+    direction = tags.get("direction")
+  if direction is None:
+    # A node actually belonging to the chosen way is already topologically associated.
+    return feature.get("id") in road.get("node_ids", ())
+
+  value = str(direction).strip().lower()
+  node_ids = road.get("node_ids", ())
+  is_way_member = feature.get("id") in node_ids
+  if value in ("both",):
+    return is_way_member
+  if value in ("forward", "backward"):
+    if not is_way_member:
+      return False
+    # The selected path is oriented in the direction the vehicle is travelling.
+    return (value == "backward") == bool(road.get("reversed", False))
+
+  facing = _compass_bearing(direction)
+  if facing is None:
+    return is_way_member
+  # A stand-alone signal's direction describes the direction it faces, opposite
+  # to the travel direction it controls.
+  return abs(_angle_difference((facing + 180.0) % 360.0, travel_bearing)) <= 60.0
 
 
 def _project_point(path, point):
@@ -48,7 +215,7 @@ def _select_road_path(roads, origin, bearing):
   """Choose the nearby OSM road way whose local tangent best matches vehicle heading.
 
   The selected way is oriented in the direction of travel. Returning None means there is
-  no sufficiently close, direction-consistent road and callers may use heading projection.
+  no sufficiently close, direction-consistent road to associate controls safely.
   """
   angle = math.radians(float(bearing))
   heading = np.asarray((math.sin(angle), math.cos(angle)), dtype=np.float64)
@@ -75,6 +242,11 @@ def _select_road_path(roads, origin, bearing):
         or coordinates[:, 1].max() < origin[1] - lat_pad):
       continue
 
+    road_tags = road.get("tags") or {}
+    oneway = str(road_tags.get("oneway", "")).strip().lower()
+    if road_tags.get("junction") == "roundabout" and oneway not in ("no", "false", "0"):
+      oneway = "yes"
+
     path = np.asarray([_geo_to_local(point, origin) for point in coordinates])
     vectors = path[1:] - path[:-1]
     lengths = np.linalg.norm(vectors, axis=1)
@@ -96,6 +268,11 @@ def _select_road_path(roads, origin, bearing):
       if lateral > ROAD_MATCH_MAX_LATERAL_M:
         continue
       direction_alignment = float(alignment[index])
+      # Respect the OSM way direction before orienting geometry for projection.
+      if oneway in ("yes", "1", "true") and direction_alignment < 0.0:
+        continue
+      if oneway == "-1" and direction_alignment > 0.0:
+        continue
       heading_penalty = (1.0 - abs(direction_alignment)) * 8.0
       score = lateral + heading_penalty
       if best is None or score < best["score"]:
@@ -111,6 +288,9 @@ def _select_road_path(roads, origin, bearing):
           "score": score,
           "path": oriented,
           "node_ids": node_ids,
+          "way_id": road.get("id"),
+          "tags": road.get("tags") or {},
+          "reversed": direction_alignment < 0.0,
           "ego_station": projection[0],
         }
   return best
@@ -130,7 +310,7 @@ def _segment_intersection_fraction(a, b, c, d):
   return None
 
 
-def _feature_station(feature, path, road, origin):
+def _feature_station(feature, path, road, origin, travel_bearing):
   """Find a stop feature's station on the selected road path and its lateral offset."""
   kind = feature.get("kind")
   coordinates = feature.get("coordinates") or ()
@@ -145,10 +325,12 @@ def _feature_station(feature, path, road, origin):
   except (TypeError, ValueError):
     return None
 
-  # OSM signal nodes that are members of the current road way are an exact topological match.
+  # A signal node on the selected way is the strongest available OSM association.
   feature_id = feature.get("id")
   node_ids = road.get("node_ids", ())
   if kind != "stop_line" and feature_id in node_ids:
+    if not _feature_direction_matches(feature, road, travel_bearing):
+      return None
     node_index = node_ids.index(feature_id)
     if node_index < len(path):
       station = float(np.sum(np.linalg.norm(np.diff(path[:node_index + 1], axis=0), axis=1)))
@@ -166,25 +348,40 @@ def _feature_station(feature, path, road, origin):
         fraction = _segment_intersection_fraction(start, end, line_start, line_end)
         if fraction is not None:
           intersections.append(float(stations[road_index] + fraction * road_length))
-    if intersections:
-      return min(intersections), 0.0
+    # A stop line must physically cross the selected approach. Merely being
+    # close to the road is not enough at a multi-approach intersection.
+    return (min(intersections), 0.0) if intersections else None
 
-  # Nodes and non-intersecting stop-line geometries use their closest point on the road.
+  if kind == "traffic_signals":
+    # A separate signal pole is usable only when its explicit facing direction
+    # points toward this approach. Nearby cross-street poles are otherwise ambiguous.
+    if not _feature_direction_matches(feature, road, travel_bearing):
+      return None
+  elif kind in ("stop", "give_way") and not _feature_direction_matches(feature, road, travel_bearing):
+    return None
+
   point = np.mean(points, axis=0) if len(points) > 1 else points[0]
   projection = _project_point(path, point)
-  if projection is None or projection[1] > FEATURE_MATCH_MAX_LATERAL_M:
+  max_lateral = (
+    FEATURE_MATCH_MAX_LATERAL_M if kind == "traffic_signals"
+    else OFF_WAY_SIGN_MATCH_MAX_LATERAL_M if kind in ("stop", "give_way")
+    else FEATURE_MATCH_MAX_LATERAL_M
+  )
+  if projection is None or projection[1] > max_lateral:
     return None
   return projection[0], projection[1]
 
 
 def project_stop_features_on_roads(roads, features, longitude, latitude, bearing,
-                                   max_distance_m=250.0):
+                                   max_distance_m=250.0, route=None):
   """Return road-relative stop features, or None when no usable current road was found.
 
   An empty list means a road was found but none of the supplied stop controls matched it.
   """
   origin = (float(longitude), float(latitude))
-  road = _select_road_path(roads, origin, bearing)
+  route_context = _route_context(route, origin, bearing)
+  approach_bearing = route_context["bearing"] if route_context is not None else float(bearing)
+  road = _select_road_path(roads, origin, approach_bearing)
   if road is None:
     return None
 
@@ -195,16 +392,24 @@ def project_stop_features_on_roads(roads, features, longitude, latitude, bearing
     kind = feature.get("kind")
     if kind not in ("stop_line", "traffic_signals", "stop", "give_way", "crossing", "level_crossing"):
       continue
-    station = _feature_station(feature, path, road, origin)
+    station = _feature_station(feature, path, road, origin, approach_bearing)
     if station is None:
       continue
     feature_station, lateral = station
     distance = feature_station - ego_station
     if not (-25.0 <= distance <= max_distance_m):
       continue
-    item = {key: value for key, value in feature.items() if key != "coordinates"}
+
+    movement, turn_degrees = _route_movement(
+      route_context, path, feature_station, distance,
+    )
+    item = {key: value for key, value in feature.items() if key not in ("coordinates", "tags")}
     item["distance_m"] = float(distance)
     item["lateral_m"] = float(lateral)
+    item["approach_way_id"] = road.get("way_id")
+    if movement is not None:
+      item["route_movement"] = movement
+      item["route_turn_degrees"] = turn_degrees
     matches.append(item)
 
   return sorted(matches, key=lambda item: item["distance_m"])[:32]

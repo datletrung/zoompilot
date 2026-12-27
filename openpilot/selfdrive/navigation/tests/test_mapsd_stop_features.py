@@ -21,6 +21,7 @@ class FakeRenderer:
 
   def __init__(self):
     self.stop_features = [{"kind": "traffic_signals", "id": 7, "distance_m": 120.0, "lateral_m": 0.0}]
+    self.received_route = None
     self.selected = {
       "valid": True,
       "state": "approaching",
@@ -41,12 +42,17 @@ class FakeRenderer:
       "zoom": 1.0,
     }
 
-  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0):
+  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
+                                 route=None):
+    self.received_route = route
     return self.stop_features
 
   def get_stop_line_distance(self, longitude, latitude, bearing, max_distance_m=250.0, stop_features=None):
     assert stop_features == self.stop_features
     return self.selected
+
+  def close(self):
+    pass
 
 
 class FakeSubMaster:
@@ -70,16 +76,20 @@ class FakeSubMaster:
 
 def test_stop_features_are_published_with_gps_even_without_a_navigation_route():
   mapsd = MapsD()
-  mapsd.renderer = FakeRenderer()
+  mapsd.stop_renderer = FakeRenderer()
   mapsd.mem_params = FakeMemoryParams()
   sm = FakeSubMaster()
 
-  # No navRoute update is delivered, so MapsD.tracker remains None.
+  # No navRoute update is delivered, so the route passed to stop matching is empty.
   with patch("openpilot.selfdrive.navigation.mapsd.latest_gps_source", return_value="gpsLocation"):
     image, valid = mapsd.update(sm)
 
   assert valid == 0
-  assert image is mapsd.blank_image
-  assert mapsd.tracker is None
-  assert mapsd.mem_params.values["OsmStopFeatures"]["features"] == mapsd.renderer.stop_features
-  assert mapsd.mem_params.values["OsmStopLineDistance"] == mapsd.renderer.selected
+  assert image.shape == mapsd.blank_image.shape
+  assert not valid
+  assert mapsd.stop_renderer is not None
+  assert mapsd.mem_params.values["OsmStopFeatures"]["features"] == mapsd.stop_renderer.stop_features
+  assert mapsd.mem_params.values["OsmStopLineDistance"] == mapsd.stop_renderer.selected
+  assert mapsd.stop_renderer.received_route is not None
+  assert len(mapsd.stop_renderer.received_route) == 0
+  mapsd.close()

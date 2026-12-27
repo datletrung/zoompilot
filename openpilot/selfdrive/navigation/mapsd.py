@@ -298,7 +298,7 @@ class MapsD:
         )
         stop_features = self.stop_renderer.get_upcoming_stop_features(
           stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
-          max_distance_m=250.0,
+          max_distance_m=250.0, route=self.route,
         )
         self.mem_params.put(
           "OsmStopFeatures",

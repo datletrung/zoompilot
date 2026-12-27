@@ -143,3 +143,184 @@ def test_road_geometry_far_from_current_position_is_not_selected():
   assert project_stop_features_on_roads(
     [far_road], [signal], longitude=0.0, latitude=0.0, bearing=90.0,
   ) is None
+
+
+
+def intersection_roads():
+  return [
+    {
+      "id": 100,
+      "node_ids": [1, 2, 3],
+      "coordinates": [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.0)],
+      "tags": {"highway": "primary"},
+    },
+    {
+      "id": 200,
+      "node_ids": [4, 5, 6],
+      "coordinates": [(0.0, -0.001), (0.0, 0.00002), (0.0, 0.001)],
+      "tags": {"highway": "secondary"},
+    },
+  ]
+
+
+def test_cross_street_signal_near_the_approach_is_not_selected():
+  roads = intersection_roads()
+  approach_signal = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.0, "latitude": 0.0,
+    "coordinates": [(0.0, 0.0)],
+  }
+  cross_street_signal = {
+    "kind": "traffic_signals", "id": 5,
+    "longitude": 0.00002, "latitude": 0.00002,
+    "coordinates": [(0.00002, 0.00002)],
+  }
+
+  matches = project_stop_features_on_roads(
+    roads, [approach_signal, cross_street_signal],
+    longitude=-0.0005, latitude=0.0, bearing=90.0,
+  )
+
+  assert [item["id"] for item in matches] == [2]
+  assert matches[0]["approach_way_id"] == 100
+
+
+def test_direction_tag_excludes_signal_for_opposite_flow_on_same_way():
+  road = {
+    "id": 20,
+    "node_ids": [1, 2, 3],
+    "coordinates": [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.0)],
+    "tags": {"highway": "primary"},
+  }
+  eastbound = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.0, "latitude": 0.0,
+    "coordinates": [(0.0, 0.0)],
+    "tags": {"traffic_signals:direction": "forward"},
+  }
+  westbound = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.0, "latitude": 0.0,
+    "coordinates": [(0.0, 0.0)],
+    "tags": {"traffic_signals:direction": "backward"},
+  }
+
+  eastbound_matches = project_stop_features_on_roads(
+    [road], [eastbound], -0.0005, 0.0, 90.0,
+  )
+  westbound_matches = project_stop_features_on_roads(
+    [road], [westbound], -0.0005, 0.0, 90.0,
+  )
+  assert len(eastbound_matches) == 1
+  assert westbound_matches == []
+
+
+def test_reversed_way_flips_forward_backward_signal_direction():
+  road = {
+    "id": 30,
+    "node_ids": [3, 2, 1],
+    "coordinates": [(0.001, 0.0), (0.0, 0.0), (-0.001, 0.0)],
+    "tags": {"highway": "primary"},
+  }
+  forward_signal = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.0, "latitude": 0.0,
+    "coordinates": [(0.0, 0.0)],
+    "tags": {"traffic_signals:direction": "forward"},
+  }
+
+  matches = project_stop_features_on_roads(
+    [road], [forward_signal], -0.0005, 0.0, 90.0,
+  )
+  assert matches == []
+
+
+def test_separate_signal_requires_matching_compass_direction():
+  road = {
+    "id": 40,
+    "node_ids": [1, 2],
+    "coordinates": [(-0.001, 0.0), (0.001, 0.0)],
+    "tags": {"highway": "primary"},
+  }
+  eastbound_signal = {
+    "kind": "traffic_signals", "id": 99,
+    "longitude": 0.0002, "latitude": 0.00003,
+    "coordinates": [(0.0002, 0.00003)],
+    "tags": {"direction": "W"},
+  }
+  northbound_signal = {
+    "kind": "traffic_signals", "id": 98,
+    "longitude": 0.0002, "latitude": 0.00003,
+    "coordinates": [(0.0002, 0.00003)],
+    "tags": {"direction": "S"},
+  }
+
+  matches = project_stop_features_on_roads(
+    [road], [eastbound_signal, northbound_signal],
+    -0.0005, 0.0, 90.0,
+  )
+  assert [item["id"] for item in matches] == [99]
+
+
+def test_route_geometry_supplies_movement_at_the_selected_approach():
+  road = {
+    "id": 50,
+    "node_ids": [1, 2, 3],
+    "coordinates": [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.0)],
+    "tags": {"highway": "primary"},
+  }
+  signal = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.0, "latitude": 0.0,
+    "coordinates": [(0.0, 0.0)],
+  }
+  route = [(-0.0005, 0.0), (0.0, 0.0), (0.0, 0.0005)]
+
+  matches = project_stop_features_on_roads(
+    [road], [signal], -0.0005, 0.0, 90.0, route=route,
+  )
+  assert len(matches) == 1
+  assert matches[0]["route_movement"] == "left"
+  assert matches[0]["route_turn_degrees"] < -25.0
+
+
+
+def test_route_geometry_classifies_a_right_turn():
+  road = {
+    "id": 51,
+    "node_ids": [1, 2, 3],
+    "coordinates": [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.0)],
+    "tags": {"highway": "primary"},
+  }
+  signal = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.0, "latitude": 0.0,
+    "coordinates": [(0.0, 0.0)],
+  }
+  route = [(-0.0005, 0.0), (0.0, 0.0), (0.0, -0.0005)]
+
+  matches = project_stop_features_on_roads(
+    [road], [signal], -0.0005, 0.0, 90.0, route=route,
+  )
+  assert len(matches) == 1
+  assert matches[0]["route_movement"] == "right"
+  assert matches[0]["route_turn_degrees"] > 25.0
+
+
+
+def test_oneway_road_is_not_matched_against_its_allowed_direction():
+  road = {
+    "id": 60,
+    "node_ids": [1, 2],
+    "coordinates": [(-0.001, 0.0), (0.001, 0.0)],
+    "tags": {"highway": "primary", "oneway": "yes"},
+  }
+  signal = {
+    "kind": "traffic_signals", "id": 2,
+    "longitude": 0.001, "latitude": 0.0,
+    "coordinates": [(0.001, 0.0)],
+  }
+
+  assert project_stop_features_on_roads(
+    [road], [signal], 0.0005, 0.0, 270.0,
+  ) is None

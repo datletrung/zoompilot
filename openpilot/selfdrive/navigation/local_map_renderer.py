@@ -806,6 +806,7 @@ class LocalMapRenderer:
               "id": int(way.id),
               "longitude": float(np.mean(coordinates[:, 0])),
               "latitude": float(np.mean(coordinates[:, 1])),
+              "tags": tags,
               "coordinates": line_coordinates,
             })
 
@@ -826,6 +827,7 @@ class LocalMapRenderer:
                 ))
                 for node in way.nodes
               ],
+              "tags": tags,
               "coordinates": coordinates.tolist(),
             })
 
@@ -891,6 +893,7 @@ class LocalMapRenderer:
             "id": int(node.id),
             "longitude": node_longitude,
             "latitude": node_latitude,
+            "tags": tags,
             "coordinates": [(node_longitude, node_latitude)],
           })
 
@@ -913,11 +916,11 @@ class LocalMapRenderer:
         self.cache.popitem(last=False)
       return tile
 
-  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0):
-    """Return stop controls projected along the best-matching local OSM road way.
+  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
+                                 route=None):
+    """Return controls associated with the current incoming road approach.
 
-    When no direction-consistent road geometry is available, fall back to the measured
-    vehicle heading. The fallback is intentionally secondary because it cannot follow bends.
+    Ambiguous nearby signals are deliberately omitted when no road way can be matched.
     """
     longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
     max_distance_m = max(0.0, float(max_distance_m))
@@ -938,29 +941,12 @@ class LocalMapRenderer:
       road_features.extend(roads)
 
     road_matches = project_stop_features_on_roads(
-      road_features, stop_features, longitude, latitude, bearing, max_distance_m,
+      road_features, stop_features, longitude, latitude, bearing,
+      max_distance_m=max_distance_m, route=route,
     )
-    if road_matches is not None:
-      return road_matches
-
-    # No trustworthy road way around the current pose. Retain the legacy heading projection
-    # as a conservative fallback rather than suppressing all mapped controls.
-    angle = math.radians(bearing)
-    sin_bearing, cos_bearing = math.sin(angle), math.cos(angle)
-    found = {}
-    for feature in stop_features:
-      en = _geo_to_local(feature["longitude"], feature["latitude"], longitude, latitude)
-      forward = float(en[0] * sin_bearing + en[1] * cos_bearing)
-      lateral = float(en[0] * cos_bearing - en[1] * sin_bearing)
-      if not (-5.0 <= forward <= max_distance_m and abs(lateral) <= 20.0):
-        continue
-      item = dict(feature)
-      item.pop("coordinates", None)
-      item["distance_m"] = forward
-      item["lateral_m"] = lateral
-      found[(item["kind"], item["id"])] = item
-
-    return sorted(found.values(), key=lambda item: item["distance_m"])[:32]
+    # A broad heading-only fallback can select a light on the cross street.
+    # No trustworthy road association means there is no safe signal target.
+    return road_matches if road_matches is not None else []
 
 
   def update_vehicle_position(self, longitude, latitude, bearing, speed_mps=None,
@@ -1035,6 +1021,9 @@ class LocalMapRenderer:
       "target_id": selected["id"],
       "distance_m": distance,
       "lateral_m": float(selected["lateral_m"]),
+      "approach_way_id": selected.get("approach_way_id"),
+      "route_movement": selected.get("route_movement"),
+      "route_turn_degrees": selected.get("route_turn_degrees"),
       "timestamp": time.monotonic(),
     }
 
