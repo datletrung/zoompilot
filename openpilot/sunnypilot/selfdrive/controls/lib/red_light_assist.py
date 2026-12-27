@@ -56,7 +56,6 @@ class RedLightAssist:
     self.last_map_confirmed = False
     self.map_target_tracker = StopTargetTracker()
     self.map_target_tracker_time = 0.0
-    self.debug_log_elapsed = 0.0
 
   def reset(self):
     self.off_cnt = 0
@@ -65,21 +64,6 @@ class RedLightAssist:
     self.last_map_confirmed = False
     self.map_target_tracker.reset()
     self.map_target_tracker_time = 0.0
-    self.debug_log_elapsed = 0.0
-
-  def _write_debug_log(self, reason, **values):
-    """Write rate-limited Map Stop diagnostics for on-device testing."""
-    self.debug_log_elapsed += self.dt
-    if self.debug_log_elapsed < 0.2:
-      return
-    self.debug_log_elapsed = 0.0
-    fields = ["reason=" + str(reason)]
-    fields.extend(str(key) + "=" + str(value) for key, value in values.items())
-    try:
-      with open("/tmp/map_stop_distance.log", "a") as log_file:
-        log_file.write(" ".join(fields) + "\n")
-    except OSError:
-      pass
 
   def is_assisting(self, model_accel, output_accel):
     """True only while Map Stop Assist actually adds braking beyond the model request."""
@@ -386,7 +370,6 @@ class RedLightAssist:
     # retain the physical stop target until the car stops or passes it.
     if (a_model > MODEL_ACCEL_RELEASE_MIN
         or self.model_predicts_acceleration(model.velocity.x, v_ego)):
-      self._write_debug_log("model_acceleration_release", speed=round(float(v_ego), 2), a_model=round(float(a_model), 3), target=tracked_map_target)
       self._release_assist()
       self.last_map_confirmed = tracked_map_target is not None
       return a_model
@@ -411,51 +394,15 @@ class RedLightAssist:
     else:
       self.last_map_confirmed = tracked_map_target is not None
 
-    velocity = np.asarray(model.velocity.x, dtype=float)
-    times = np.asarray(ModelConstants.T_IDXS, dtype=float)
-    model_decel = self.model_predicted_deceleration(velocity, v_ego)
-    predicted_stop_position = self._model_stop_position(model, velocity, times)
-    lateral_accel = self._max_predicted_lateral_acceleration(model, velocity, times)
-    action = getattr(model, "action", None)
-    action_should_stop = bool(getattr(action, "shouldStop", False))
-    target_distance = mapped_stop - mapped_buffer if mapped_stop is not None else None
     stop_intent = (
       allowed and mapped_stop is not None
-      and self.model_predicts_stop_at_target(model, v_ego, target_distance, min_model_decel)
+      and self.model_predicts_stop_at_target(
+        model, v_ego, mapped_stop - mapped_buffer, min_model_decel,
+      )
     )
-    distance_to_target = max(0.0, target_distance) if target_distance is not None else 0.0
+    distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
     required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if stop_intent else 0.0
     map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
-
-    if lead_present:
-      reason = "lead_present"
-    elif v_ego < V_MIN:
-      reason = "below_min_speed"
-    elif tracked_map_target is None:
-      reason = "no_tracked_map_target"
-    elif mapped_stop is None:
-      reason = "map_target_rejected_by_distance_or_lateral_filter"
-    elif not stop_intent:
-      reason = "model_stop_condition_false"
-    elif required_decel < RED_LIGHT_A_MIN:
-      reason = "required_decel_below_min"
-    else:
-      reason = "BRAKE_REQUESTED"
-    self._write_debug_log(
-      reason, speed=round(float(v_ego), 2), a_model=round(float(a_model), 3),
-      lead=bool(lead_present), allowed=bool(allowed),
-      target_kind=tracked_map_target.get("target_kind") if tracked_map_target else None,
-      target_id=tracked_map_target.get("target_id") if tracked_map_target else None,
-      raw_target_m=round(float(mapped_stop), 2) if mapped_stop is not None else None,
-      buffer_m=round(float(mapped_buffer), 2),
-      stop_distance_m=round(float(distance_to_target), 2) if mapped_stop is not None else None,
-      model_decel=round(float(model_decel), 3), action_should_stop=action_should_stop,
-      predicted_stop_m=round(float(predicted_stop_position), 2) if predicted_stop_position is not None else None,
-      lateral_accel=round(float(lateral_accel), 3),
-      stop_intent=bool(stop_intent), required_decel=round(float(required_decel), 3),
-      accel_min=round(float(ACCEL_MIN), 3), active=bool(self.active),
-      requested_accel=round(float(max(ACCEL_MIN, -required_decel)), 3) if map_stop_requested else None,
-    )
 
     if map_stop_requested:
       self.off_cnt = 0
