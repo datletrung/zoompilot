@@ -160,6 +160,62 @@ class CameraView(Widget):
     if self._placeholder_color:
       rl.draw_rectangle_rec(rect, self._placeholder_color)
 
+    # Keep the loading animation in the UI renderer, not mapsd: it continues
+    # animating even while the map/camera producer is waiting for its next frame.
+    self._draw_loading_globe(rect)
+
+  @staticmethod
+  def _draw_loading_globe(rect: rl.Rectangle) -> None:
+    """Draw a large, lightweight rotating wireframe globe while no frame is available."""
+    import math
+
+    radius = int(min(72.0, rect.width * 0.18, rect.height * 0.22))
+    if radius < 18:
+      return
+
+    center_x = int(rect.x + rect.width / 2)
+    center_y = int(rect.y + rect.height / 2)
+    phase = rl.get_time() * 0.95
+
+    # A restrained halo makes the globe readable over both dark and bright
+    # placeholder colors without obscuring the camera/map area.
+    rl.draw_circle_lines(center_x, center_y, radius + 7, rl.Color(45, 155, 235, 55))
+    rl.draw_circle_lines(center_x, center_y, radius + 3, rl.Color(45, 155, 235, 90))
+    rl.draw_circle_lines(center_x, center_y, radius, rl.Color(105, 205, 255, 235))
+
+    # Latitude rings: flattened ellipses clipped naturally by the globe outline.
+    segments = 48
+    for latitude in (-0.58, 0.0, 0.58):
+      ring_x = radius * math.cos(latitude)
+      ring_y = radius * 0.25
+      y_offset = radius * math.sin(latitude)
+      previous = None
+      for i in range(segments + 1):
+        angle = (2.0 * math.pi * i) / segments
+        point = (
+          int(center_x + ring_x * math.cos(angle)),
+          int(center_y + y_offset + ring_y * math.sin(angle)),
+        )
+        if previous is not None:
+          rl.draw_line(previous[0], previous[1], point[0], point[1],
+                       rl.Color(80, 185, 255, 175))
+        previous = point
+
+    # Two meridians with a changing apparent width create the rotation.
+    for offset in (0.0, math.pi / 2):
+      width = max(0.10, abs(math.cos(phase + offset)))
+      previous = None
+      for i in range(segments + 1):
+        angle = (2.0 * math.pi * i) / segments
+        point = (
+          int(center_x + radius * width * math.cos(angle)),
+          int(center_y + radius * math.sin(angle)),
+        )
+        if previous is not None:
+          rl.draw_line(previous[0], previous[1], point[0], point[1],
+                       rl.Color(115, 215, 255, 210))
+        previous = point
+
   def _frame_color(self) -> tuple[np.ndarray, float]:
     """the frame's per channel curve and saturation"""
     return FRAME_COLOR
