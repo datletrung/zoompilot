@@ -192,10 +192,12 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsReleaseSpBranch", {CLEAR_ON_MANAGER_START, BOOL}},
     {"LastGPSPositionFused", {PERSISTENT, STRING}},
     {"LeadDepartAlert", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"RedLightAssist", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"RedLightAssistMode", {PERSISTENT | BACKUP, INT, "0"}},  // 0 Off, 1 Model Stop, 2 Map Stop, 3 Model + Map Stop
-    {"RedLightAssistMinDecel", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // minimum model-predicted slowdown for Map Stop, m/s^2
+    {"RedLightAssist", {PERSISTENT | BACKUP, BOOL, "0"}},  // map-only stop assist
+    {"RedLightAssistMode", {PERSISTENT | BACKUP, INT, "0"}},  // deprecated: retained for one-time map-only migration
+    {"RedLightAssistMinDecel", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // minimum model-predicted deceleration, m/s^2
+    {"RedLightAssistMinLatchTime", {PERSISTENT | BACKUP, FLOAT, "0.5"}},  // seconds the map/deceleration trigger must persist
     {"RedLightAssistModeMigrated", {PERSISTENT | BACKUP, BOOL}},
+    {"RedLightAssistMapOnlyMigrated", {PERSISTENT | BACKUP, BOOL}},
     {"MapboxToken", {PERSISTENT | DONT_LOG, STRING}},
     {"MaxTimeOffroad", {PERSISTENT | BACKUP, INT, "1800"}},
     {"ModelRunnerTypeCache", {CLEAR_ON_ONROAD_TRANSITION, INT}},

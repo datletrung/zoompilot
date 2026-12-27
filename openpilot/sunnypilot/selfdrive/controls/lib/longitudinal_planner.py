@@ -38,7 +38,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.roll_in import RollIn
 from openpilot.sunnypilot.selfdrive.controls.lib.stock_gap import StockGap
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
-  MODEL_SLOWING_MIN_DECEL, RedLightAssist, RedLightAssistMode,
+  MODEL_SLOWING_MIN_DECEL, MODEL_SLOWING_MIN_LATCH_TIME, RedLightAssist,
 )
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -261,39 +261,32 @@ class LongitudinalPlannerSP:
 
   def apply_red_light_assist(self, sm: messaging.SubMaster, a_e2e: float, v_ego: float,
                              reset_state: bool) -> float:
-    """Apply the selected model-stop and/or map-stop assist mode."""
-    if not self.openpilot_longitudinal:
+    """Apply the map-only stop assist when enabled."""
+    if not self.openpilot_longitudinal or not self.params.get_bool("RedLightAssist"):
       self.red_light_assist.reset()
       return a_e2e
 
-    try:
-      mode = RedLightAssistMode(int(self.params.get("RedLightAssistMode", return_default=True) or 0))
-    except (TypeError, ValueError):
-      mode = RedLightAssistMode.off
-
-    if mode == RedLightAssistMode.off:
-      self.red_light_assist.reset()
-      return a_e2e
-
-    if mode in (RedLightAssistMode.map_stop, RedLightAssistMode.model_and_map_stop):
-      map_features = self._get_osm_stop_features()
-      map_stop_target = self._get_osm_stop_target()
-    else:
-      map_features = None
-      map_stop_target = None
+    map_features = self._get_osm_stop_features()
+    map_stop_target = self._get_osm_stop_target()
 
     try:
       min_model_decel = float(self.params.get("RedLightAssistMinDecel", return_default=True) or MODEL_SLOWING_MIN_DECEL)
     except (TypeError, ValueError):
       min_model_decel = MODEL_SLOWING_MIN_DECEL
 
+    try:
+      min_latch_time = float(self.params.get("RedLightAssistMinLatchTime", return_default=True)
+                             or MODEL_SLOWING_MIN_LATCH_TIME)
+    except (TypeError, ValueError):
+      min_latch_time = MODEL_SLOWING_MIN_LATCH_TIME
+
     lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     return self.red_light_assist.update(
       sm['modelV2'], v_ego, a_e2e, lead, reset_state,
       map_features=map_features,
       map_stop_target=map_stop_target,
-      mode=mode,
       min_model_decel=min_model_decel,
+      min_latch_time=min_latch_time,
     )
 
   def _update_curve_speed(self) -> None:

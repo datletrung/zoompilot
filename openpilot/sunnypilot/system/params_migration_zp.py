@@ -76,8 +76,30 @@ def _migrate_red_light_assist_mode(params: Params) -> None:
     cloudlog.exception("params_migration_zp: red-light-assist mode migration failed, retrying next boot")
 
 
+def _migrate_red_light_assist_to_map_only(params: Params) -> None:
+  # All prior modes now use the map-only assist. Model Stop and Model + Map Stop
+  # migrate to enabled map stop; Off remains off. This marker is separate from
+  # the older mode migration so existing installs receive this conversion once.
+  marker = "RedLightAssistMapOnlyMigrated"
+  if params.get_bool(marker):
+    return
+  try:
+    enabled = params.get_bool("RedLightAssist")
+    if params.get_bool("RedLightAssistModeMigrated"):
+      try:
+        enabled = int(params.get("RedLightAssistMode", return_default=True) or 0) != 0
+      except (TypeError, ValueError):
+        pass
+    params.put_bool("RedLightAssist", enabled, block=True)
+    params.put_bool(marker, True, block=True)
+    cloudlog.info(f"params_migration_zp: migrated map-only red light assist (enabled={enabled})")
+  except Exception:
+    cloudlog.exception("params_migration_zp: map-only red-light-assist migration failed, retrying next boot")
+
+
 def run_migration_zp(params: Params) -> None:
   _migrate_red_light_assist_mode(params)
+  _migrate_red_light_assist_to_map_only(params)
   _migrate_e2e_assists_on(params)
   _migrate_lane_center_ui(params)
   _fold_speed_limit_sources(params)
