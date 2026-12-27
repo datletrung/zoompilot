@@ -2,8 +2,7 @@
 On-road display for the next mapped traffic-control target.
 
 MapsD publishes this target from GPS independently of route/navigation state.
-This renderer reads the shared-memory value directly so the distance remains
-visible when the navigation panel is not open.
+The HUD only shows it while Map Stop Assist is actively adding braking.
 """
 import json
 import math
@@ -13,9 +12,7 @@ import time
 import raylib_nb as rl
 
 from openpilot.common.constants import CV
-from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
-from openpilot.selfdrive.ui.onroad.hud_renderer import UI_CONFIG
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -86,6 +83,11 @@ def is_vehicle_moving(v_ego):
   return math.isfinite(speed) and speed > STOP_SPEED_THRESHOLD
 
 
+def should_display_stop_target(target, v_ego, assist_active):
+  """Require a valid target, a moving vehicle, and actual Map Stop Assist braking."""
+  return target is not None and bool(assist_active) and is_vehicle_moving(v_ego)
+
+
 def format_stop_distance(meters, is_metric):
   meters = max(0.0, float(meters))
   if is_metric:
@@ -105,67 +107,83 @@ class MapStopDistanceRenderer(Widget):
     self._mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
     self._target = None
     self._font_bold = gui_app.font(FontWeight.BOLD)
-    self._font_demi = gui_app.font(FontWeight.SEMI_BOLD)
 
   def update(self):
-    if not ui_state.received_since_started("carState") or not is_vehicle_moving(ui_state.sm["carState"].vEgo):
+    if not ui_state.received_since_started("carState"):
       self._target = None
       return
 
-    self._target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
-
-  @staticmethod
-  def _draw_centered(font, text, size, x, y, color):
-    text_size = measure_text_cached(font, text, size)
-    rl.draw_text_ex(font, text, rl.Vector2(x - text_size.x / 2, y - text_size.y / 2), size, 0, color)
+    assist_active = (
+      ui_state.received_since_started("longitudinalPlanSP")
+      and ui_state.sm["longitudinalPlanSP"].redLightAssistActive
+    )
+    target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
+    self._target = target if should_display_stop_target(
+      target, ui_state.sm["carState"].vEgo, assist_active,
+    ) else None
 
   def _render(self, rect: rl.Rectangle):
     target = self._target
     if target is None:
       return
 
-    is_mici = HARDWARE.get_device_type() == "mici"
-    if is_mici:
-      scale = max(0.75, min(rect.width / 1920.0, 1.0))
-      width = 300.0 * scale
-      height = 104.0 * scale
-      x = rect.x + rect.width - width - 28.0 * scale
-      y = rect.y + 30.0 * scale
-    else:
-      limit_width = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
-      sign_right = rect.x + 60 + limit_width + 30 - 6 + limit_width
-      width = 250.0
-      height = 104.0
-      x = sign_right + 20.0
-      y = rect.y + 45 - 6
+    # Prominent, centered badge in the top HUD area on both Tici and Mici.
+    scale = max(0.65, min(rect.width / 1600.0, 1.0))
+    width = 400.0 * scale
+    height = 124.0 * scale
+    x = rect.x + (rect.width - width) / 2.0
+    y = rect.y + 24.0 * scale
 
-    # Keep the pill within the camera viewport on narrow layouts.
-    margin = 12.0
-    x = min(x, rect.x + rect.width - width - margin)
-    x = max(rect.x + margin, x)
-
-    bg = rl.Color(5, 12, 18, 205)
-    border = rl.Color(235, 180, 82, 220)
+    # A visible warm outline separates the alert from bright and dark camera scenes.
+    glow = rl.Color(255, 174, 64, 80)
+    bg = rl.Color(6, 10, 16, 238)
+    border = rl.Color(255, 181, 66, 255)
+    icon_color = rl.Color(245, 248, 250, 255)
+    icon_dim = rl.Color(170, 184, 194, 255)
+    text_color = rl.Color(255, 255, 255, 255)
     accent = rl.Color(255, 198, 92, 255)
-    secondary = rl.Color(190, 200, 205, 255)
-    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), 0.22, 12, bg)
-    rl.draw_rectangle_rounded_lines_ex(rl.Rectangle(x, y, width, height), 0.22, 12, 3, border)
 
-    label = target["label"]
+    outer = rl.Rectangle(x - 4.0 * scale, y - 4.0 * scale, width + 8.0 * scale, height + 8.0 * scale)
+    badge = rl.Rectangle(x, y, width, height)
+    rl.draw_rectangle_rounded(outer, 0.28, 12, glow)
+    rl.draw_rectangle_rounded(badge, 0.28, 12, bg)
+    rl.draw_rectangle_rounded_lines_ex(badge, 0.28, 12, 4.0 * scale, border)
+
+    # Neutral traffic-light pictogram: no lamp is highlighted because OSM has no phase data.
+    icon_x = x + 34.0 * scale
+    icon_y = y + 16.0 * scale
+    icon_w = 56.0 * scale
+    icon_h = 84.0 * scale
+    icon_rect = rl.Rectangle(icon_x, icon_y, icon_w, icon_h)
+    rl.draw_rectangle_rounded(icon_rect, 0.25, 8, rl.Color(24, 32, 40, 255))
+    rl.draw_rectangle_rounded_lines_ex(icon_rect, 0.25, 8, 3.0 * scale, icon_color)
+
+    bulb_radius = 7.5 * scale
+    bulb_x = icon_x + icon_w / 2.0
+    for i in range(3):
+      bulb_y = icon_y + (18.0 + i * 24.0) * scale
+      rl.draw_circle_v(rl.Vector2(bulb_x, bulb_y), bulb_radius, icon_dim)
+      rl.draw_circle_v(rl.Vector2(bulb_x, bulb_y), bulb_radius * 0.48, icon_color)
+
+    pole = rl.Rectangle(bulb_x - 3.0 * scale, icon_y + icon_h, 6.0 * scale, 9.0 * scale)
+    rl.draw_rectangle_rounded(pole, 0.2, 4, icon_dim)
+
     if target["state"] == "at_line":
       distance_text = "AT LINE"
+      distance_color = accent
     else:
       distance_text = format_stop_distance(target["distance_m"], ui_state.is_metric)
+      distance_color = text_color
 
-    scale = 0.75 if is_mici and rect.width < 1200 else 1.0
-    label_size = int(28 * scale)
-    distance_size = int(52 * scale)
-    label_width = measure_text_cached(self._font_demi, label, label_size).x
-    max_label_width = width - 24
-    if label_width > max_label_width:
-      label_size = int(label_size * max_label_width / label_width)
-    self._draw_centered(self._font_demi, label, label_size, x + width / 2, y + 30 * (height / 104.0), secondary)
+    text_left = x + 122.0 * scale
+    text_right = x + width - 24.0 * scale
+    text_area_width = text_right - text_left
+    text_size = int(76 * scale)
+    measured = measure_text_cached(self._font_bold, distance_text, text_size)
+    if measured.x > text_area_width:
+      text_size = max(24, int(text_size * text_area_width / measured.x))
+      measured = measure_text_cached(self._font_bold, distance_text, text_size)
 
-    distance_color = accent if target["state"] == "at_line" else rl.WHITE
-    self._draw_centered(self._font_bold, distance_text, distance_size, x + width / 2,
-                        y + 72 * (height / 104.0), distance_color)
+    text_x = text_left + (text_area_width - measured.x) / 2.0
+    text_y = y + (height - measured.y) / 2.0
+    rl.draw_text_ex(self._font_bold, distance_text, rl.Vector2(text_x, text_y), text_size, 0, distance_color)

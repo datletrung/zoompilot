@@ -8,6 +8,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.map_stop_distance import (
   format_stop_distance,
   is_vehicle_moving,
   parse_stop_target,
+  should_display_stop_target,
 )
 
 
@@ -86,6 +87,23 @@ class TestVehicleMoving:
   @pytest.mark.parametrize("speed", [None, float("nan"), float("inf"), "invalid"])
   def test_invalid_speed_hides_badge(self, speed):
     assert not is_vehicle_moving(speed)
+
+
+class TestDisplayGate:
+  def test_target_is_hidden_when_assist_is_not_actively_braking(self):
+    target = parse_stop_target(target_payload(), now=100.0)
+    assert not should_display_stop_target(target, 15.0, False)
+
+  def test_target_is_shown_when_assist_is_braking_and_vehicle_is_moving(self):
+    target = parse_stop_target(target_payload(), now=100.0)
+    assert should_display_stop_target(target, 15.0, True)
+
+  def test_target_stays_hidden_at_a_standstill_even_with_assist_flag(self):
+    target = parse_stop_target(target_payload(), now=100.0)
+    assert not should_display_stop_target(target, 0.0, True)
+
+  def test_missing_target_is_never_shown(self):
+    assert not should_display_stop_target(None, 15.0, True)
 
 
 class TestFormatStopDistance:
