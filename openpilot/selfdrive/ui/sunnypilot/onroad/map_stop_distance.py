@@ -13,7 +13,7 @@ import raylib_nb as rl
 
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
@@ -83,23 +83,9 @@ def is_vehicle_moving(v_ego):
   return math.isfinite(speed) and speed > STOP_SPEED_THRESHOLD
 
 
-def is_turn_maneuver(maneuver_modifier):
-  """Return True when the active navigation instruction represents a turn."""
-  if not isinstance(maneuver_modifier, str):
-    return False
-
-  modifier = maneuver_modifier.lower().replace("-", "").replace("_", "").replace(" ", "")
-  return "left" in modifier or "right" in modifier or "uturn" in modifier
-
-
-def should_display_stop_target(target, v_ego, assist_active, navigation_turn_active=False):
-  """Require a valid target, active braking, movement, and no competing turn instruction."""
-  return (
-    target is not None
-    and bool(assist_active)
-    and not bool(navigation_turn_active)
-    and is_vehicle_moving(v_ego)
-  )
+def should_display_stop_target(target, v_ego, assist_active):
+  """Require a valid target, a moving vehicle, and actual Map Stop Assist braking."""
+  return target is not None and bool(assist_active) and is_vehicle_moving(v_ego)
 
 
 def format_stop_distance(meters, is_metric):
@@ -132,19 +118,9 @@ class MapStopDistanceRenderer(Widget):
       and ui_state.sm["longitudinalPlanSP"].redLightAssistActive
     )
 
-    # Yield the Map Stop HUD to the stock navigation turn indicator.
-    navigation_turn_active = (
-      ui_state.sm.valid["navInstruction"]
-      and ui_state.sm.alive["navInstruction"]
-      and is_turn_maneuver(ui_state.sm["navInstruction"].maneuverModifier)
-    )
-
     target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
     self._target = target if should_display_stop_target(
-      target,
-      ui_state.sm["carState"].vEgo,
-      assist_active,
-      navigation_turn_active,
+      target, ui_state.sm["carState"].vEgo, assist_active,
     ) else None
 
   def _render(self, rect: rl.Rectangle):
@@ -165,11 +141,25 @@ class MapStopDistanceRenderer(Widget):
       distance_text = format_stop_distance(target["distance_m"], ui_state.is_metric)
       distance_color = rl.WHITE
 
-    text_size = int(42 * scale)
+    text_size = int(36 * scale)
     text_measure = measure_text_cached(self._font_bold, distance_text, text_size)
     total_width = icon_w + gap + text_measure.x
-    x = rect.x + (rect.width - total_width) / 2.0
-    y = rect.y + 12.0 * scale
+
+    # Use the lower-left status row where the Chestnut GPU indicator lives.
+    # On Mici, keep Map Stop immediately to its right rather than covering it.
+    x = rect.x + 14.0
+    if not gui_app.big_ui() and ui_state.chestnut_state in (
+      ChestnutState.LOADING,
+      ChestnutState.UNCOMPILED,
+      ChestnutState.FAILED,
+      ChestnutState.ACTIVE,
+    ):
+      chestnut_width = 61.0 if ui_state.chestnut_state in (
+        ChestnutState.UNCOMPILED, ChestnutState.FAILED,
+      ) else 48.0
+      x += chestnut_width + 12.0 * scale
+
+    y = rect.y + rect.height - 10.0 - icon_h
 
     # Compact traffic-light housing: black face, thin light outline, no stem.
     lamp_radius = 4.0 * scale
