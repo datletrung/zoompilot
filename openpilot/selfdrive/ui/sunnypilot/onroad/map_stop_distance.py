@@ -127,63 +127,49 @@ class MapStopDistanceRenderer(Widget):
     if target is None:
       return
 
-    # Prominent, centered badge in the top HUD area on both Tici and Mici.
-    scale = max(0.65, min(rect.width / 1600.0, 1.0))
-    width = 400.0 * scale
-    height = 124.0 * scale
-    x = rect.x + (rect.width - width) / 2.0
-    y = rect.y + 24.0 * scale
-
-    # A visible warm outline separates the alert from bright and dark camera scenes.
-    glow = rl.Color(255, 174, 64, 80)
-    bg = rl.Color(6, 10, 16, 238)
-    border = rl.Color(255, 181, 66, 255)
-    icon_color = rl.Color(245, 248, 250, 255)
-    icon_dim = rl.Color(170, 184, 194, 255)
-    text_color = rl.Color(255, 255, 255, 255)
-    accent = rl.Color(255, 198, 92, 255)
-
-    outer = rl.Rectangle(x - 4.0 * scale, y - 4.0 * scale, width + 8.0 * scale, height + 8.0 * scale)
-    badge = rl.Rectangle(x, y, width, height)
-    rl.draw_rectangle_rounded(outer, 0.28, 12, glow)
-    rl.draw_rectangle_rounded(badge, 0.28, 12, bg)
-    rl.draw_rectangle_rounded_lines_ex(badge, 0.28, 12, 4.0 * scale, border)
-
-    # Neutral traffic-light pictogram: no lamp is highlighted because OSM has no phase data.
-    icon_x = x + 34.0 * scale
-    icon_y = y + 16.0 * scale
-    icon_w = 56.0 * scale
-    icon_h = 84.0 * scale
-    icon_rect = rl.Rectangle(icon_x, icon_y, icon_w, icon_h)
-    rl.draw_rectangle_rounded(icon_rect, 0.25, 8, rl.Color(24, 32, 40, 255))
-    rl.draw_rectangle_rounded_lines_ex(icon_rect, 0.25, 8, 3.0 * scale, icon_color)
-
-    bulb_radius = 7.5 * scale
-    bulb_x = icon_x + icon_w / 2.0
-    for i in range(3):
-      bulb_y = icon_y + (18.0 + i * 24.0) * scale
-      rl.draw_circle_v(rl.Vector2(bulb_x, bulb_y), bulb_radius, icon_dim)
-      rl.draw_circle_v(rl.Vector2(bulb_x, bulb_y), bulb_radius * 0.48, icon_color)
-
-    pole = rl.Rectangle(bulb_x - 3.0 * scale, icon_y + icon_h, 6.0 * scale, 9.0 * scale)
-    rl.draw_rectangle_rounded(pole, 0.2, 4, icon_dim)
+    # Small, borderless HUD cue, sized similarly to the Chestnut status icon.
+    scale = max(0.75, min(rect.width / 1920.0, 1.0))
+    icon_w = 30.0 * scale
+    icon_h = 36.0 * scale
+    gap = 12.0 * scale
 
     if target["state"] == "at_line":
       distance_text = "AT LINE"
-      distance_color = accent
+      distance_color = rl.Color(255, 198, 92, 255)
     else:
       distance_text = format_stop_distance(target["distance_m"], ui_state.is_metric)
-      distance_color = text_color
+      distance_color = rl.WHITE
 
-    text_left = x + 122.0 * scale
-    text_right = x + width - 24.0 * scale
-    text_area_width = text_right - text_left
-    text_size = int(76 * scale)
-    measured = measure_text_cached(self._font_bold, distance_text, text_size)
-    if measured.x > text_area_width:
-      text_size = max(24, int(text_size * text_area_width / measured.x))
-      measured = measure_text_cached(self._font_bold, distance_text, text_size)
+    text_size = int(42 * scale)
+    text_measure = measure_text_cached(self._font_bold, distance_text, text_size)
+    total_width = icon_w + gap + text_measure.x
+    x = rect.x + (rect.width - total_width) / 2.0
+    y = rect.y + 12.0 * scale
 
-    text_x = text_left + (text_area_width - measured.x) / 2.0
-    text_y = y + (height - measured.y) / 2.0
-    rl.draw_text_ex(self._font_bold, distance_text, rl.Vector2(text_x, text_y), text_size, 0, distance_color)
+    # Minimal traffic-light glyph: three small colored lamps, no housing or badge.
+    lamp_radius = 4.5 * scale
+    lamp_x = x + icon_w / 2.0
+    lamp_spacing = 11.0 * scale
+    lamp_colors = (
+      rl.Color(235, 82, 82, 255),
+      rl.Color(245, 190, 72, 255),
+      rl.Color(90, 190, 125, 255),
+    )
+    for i, color in enumerate(lamp_colors):
+      lamp_y = y + lamp_radius + i * lamp_spacing
+      rl.draw_circle_v(rl.Vector2(lamp_x, lamp_y), lamp_radius, color)
+
+    # Small stem, matching the simple flat icon treatment.
+    stem = rl.Rectangle(lamp_x - 1.5 * scale, y + icon_h - 2.0 * scale,
+                        3.0 * scale, 4.0 * scale)
+    rl.draw_rectangle_rec(stem, rl.Color(210, 215, 220, 230))
+
+    text_y = y + (icon_h - text_measure.y) / 2.0
+    rl.draw_text_ex(
+      self._font_bold,
+      distance_text,
+      rl.Vector2(x + icon_w + gap, text_y),
+      text_size,
+      0,
+      distance_color,
+    )
