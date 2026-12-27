@@ -24,6 +24,7 @@ from openpilot.system.ui.widgets import Widget
 STOP_TARGET_MAX_AGE = 1.0
 STOP_TARGET_MAX_DISTANCE = 250.0
 STOP_TARGET_MAX_LATERAL = 12.0
+STOP_SPEED_THRESHOLD = 0.3  # m/s; hide the badge at a standstill.
 
 STOP_TARGET_LABELS = {
   "traffic_signals": "TRAFFIC LIGHT",
@@ -75,6 +76,16 @@ def parse_stop_target(raw, now=None):
     return None
 
 
+def is_vehicle_moving(v_ego):
+  """Return True only when vehicle speed is above the standstill threshold."""
+  try:
+    speed = abs(float(v_ego))
+  except (TypeError, ValueError, OverflowError):
+    return False
+
+  return math.isfinite(speed) and speed > STOP_SPEED_THRESHOLD
+
+
 def format_stop_distance(meters, is_metric):
   meters = max(0.0, float(meters))
   if is_metric:
@@ -97,6 +108,10 @@ class MapStopDistanceRenderer(Widget):
     self._font_demi = gui_app.font(FontWeight.SEMI_BOLD)
 
   def update(self):
+    if not ui_state.received_since_started("carState") or not is_vehicle_moving(ui_state.sm["carState"].vEgo):
+      self._target = None
+      return
+
     self._target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
 
   @staticmethod

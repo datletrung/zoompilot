@@ -3,8 +3,10 @@ import json
 import pytest
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.map_stop_distance import (
+  STOP_SPEED_THRESHOLD,
   STOP_TARGET_MAX_AGE,
   format_stop_distance,
+  is_vehicle_moving,
   parse_stop_target,
 )
 
@@ -70,6 +72,20 @@ class TestParseStopTarget:
 
   def test_malformed_json_is_rejected(self):
     assert parse_stop_target("{", now=100.0) is None
+
+
+class TestVehicleMoving:
+  @pytest.mark.parametrize("speed", [0.0, 0.1, -0.2, STOP_SPEED_THRESHOLD])
+  def test_stopped_or_nearly_stopped_vehicle_hides_badge(self, speed):
+    assert not is_vehicle_moving(speed)
+
+  @pytest.mark.parametrize("speed", [0.31, 1.0, -3.0])
+  def test_moving_vehicle_shows_badge(self, speed):
+    assert is_vehicle_moving(speed)
+
+  @pytest.mark.parametrize("speed", [None, float("nan"), float("inf"), "invalid"])
+  def test_invalid_speed_hides_badge(self, speed):
+    assert not is_vehicle_moving(speed)
 
 
 class TestFormatStopDistance:
