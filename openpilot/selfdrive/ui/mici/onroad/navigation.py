@@ -105,59 +105,66 @@ class NavigationPanel(Widget):
     return f"{round(feet):.0f} ft" if feet < 5280.0 else f"{feet / 5280.0:.2f} mi"
 
   def _draw_loading(self, rect):
-    """Animated satellite-to-car link with compact GPS and route readiness dots."""
+    """Draw a rotating globe while mapsd is waiting for a usable map frame."""
     gps_ready = latest_gps_source(ui_state.sm) is not None
     route_ready = self.routing
 
     cx = rect.x + rect.width / 2
-    cy = rect.y + rect.height * 0.40
+    cy = rect.y + rect.height * 0.39
+    radius = min(rect.width * 0.29, rect.height * 0.23, 78)
+    radius = max(24, radius)
 
-    # Satellite at the upper-left and car at the lower-right.
-    satellite = rl.Vector2(cx - 34, cy - 13)
-    car = rl.Vector2(cx + 34, cy + 17)
+    globe_color = rl.Color(105, 205, 226, 235)
+    faint_color = rl.Color(76, 145, 166, 105)
+    bright_color = rl.Color(175, 225, 235, 210)
 
-    panel_color = rl.Color(105, 137, 157, 255)
-    satellite_color = rl.Color(205, 220, 229, 255)
-    car_color = rl.Color(205, 220, 229, 255)
-    signal_color = rl.Color(105, 205, 226, 255)
+    # Subtle outer halo and globe outline.
+    rl.draw_circle_v(rl.Vector2(cx, cy), radius + 8, rl.Color(40, 105, 125, 24))
+    rl.draw_circle_lines(int(cx), int(cy), radius, faint_color)
 
-    # Solar panels and satellite body.
-    rl.draw_rectangle_rec(rl.Rectangle(satellite.x - 21, satellite.y - 5, 13, 10), panel_color)
-    rl.draw_rectangle_rec(rl.Rectangle(satellite.x + 8, satellite.y - 5, 13, 10), panel_color)
-    rl.draw_rectangle_rounded(rl.Rectangle(satellite.x - 8, satellite.y - 8, 16, 16), 0.22, 4, satellite_color)
-    rl.draw_line_ex(
-      rl.Vector2(satellite.x + 2, satellite.y - 8),
-      rl.Vector2(satellite.x + 9, satellite.y - 16), 2, satellite_color,
-    )
-    rl.draw_circle_v(rl.Vector2(satellite.x + 10, satellite.y - 17), 2.2, signal_color)
+    # Latitude rings: projected circles become progressively flatter toward the poles.
+    for latitude in (-0.58, 0.0, 0.58):
+      ring_y = radius * latitude
+      ring_rx = radius * (1.0 if latitude == 0.0 else 0.82)
+      ring_ry = max(2.0, radius * (0.30 if latitude == 0.0 else 0.25))
+      previous = None
+      for segment in range(49):
+        angle = segment * 2.0 * 3.141592653589793 / 48
+        point = rl.Vector2(cx + ring_rx * __import__('math').cos(angle),
+                           cy + ring_y + ring_ry * __import__('math').sin(angle))
+        if previous is not None:
+          rl.draw_line_ex(previous, point, 1.3, faint_color)
+        previous = point
 
-    # Car body, cabin, windows, and wheels.
-    rl.draw_rectangle_rounded(rl.Rectangle(car.x - 20, car.y - 2, 40, 14), 0.35, 6, car_color)
-    rl.draw_rectangle_rounded(rl.Rectangle(car.x - 11, car.y - 11, 23, 12), 0.3, 5, panel_color)
-    rl.draw_rectangle_rec(rl.Rectangle(car.x - 8, car.y - 9, 7, 7), rl.Color(33, 54, 66, 255))
-    rl.draw_rectangle_rec(rl.Rectangle(car.x + 1, car.y - 9, 7, 7), rl.Color(33, 54, 66, 255))
-    wheel_color = rl.Color(28, 36, 43, 255)
-    rl.draw_circle_v(rl.Vector2(car.x - 12, car.y + 11), 3.5, wheel_color)
-    rl.draw_circle_v(rl.Vector2(car.x + 12, car.y + 11), 3.5, wheel_color)
-
-    # A faint link with moving signal packets traveling from satellite to vehicle.
-    link_start = rl.Vector2(satellite.x + 12, satellite.y + 5)
-    link_end = rl.Vector2(car.x - 17, car.y + 3)
-    rl.draw_line_ex(link_start, link_end, 1.5, rl.Color(105, 155, 174, 105))
+    # Rotating meridians. Their horizontal radius changes with time to create a globe-turning effect.
     elapsed = rl.get_time()
-    for i in range(3):
-      phase = (elapsed * 0.8 + i / 3) % 1.0
-      pulse = rl.Vector2(
-        link_start.x + (link_end.x - link_start.x) * phase,
-        link_start.y + (link_end.y - link_start.y) * phase,
-      )
-      rl.draw_circle_v(pulse, 2.5, signal_color)
+    import math
+    rotation = elapsed * 1.15
+    for meridian in range(3):
+      phase = rotation + meridian * math.pi / 3
+      horizontal_scale = abs(math.cos(phase))
+      direction = -1.0 if math.sin(phase) < 0 else 1.0
+      previous = None
+      for segment in range(49):
+        angle = -math.pi / 2 + segment * math.pi / 48
+        point = rl.Vector2(
+          cx + direction * radius * horizontal_scale * math.cos(angle),
+          cy + radius * math.sin(angle),
+        )
+        if previous is not None:
+          rl.draw_line_ex(previous, point, 1.6, bright_color if meridian == 0 else faint_color)
+        previous = point
 
-    # Three progress dots: GPS and route turn green; map readiness is represented by the map appearing.
-    dot_y = rect.y + rect.height * 0.73
+    # A small moving highlight travels around the globe's equator.
+    highlight_angle = elapsed * 1.15
+    highlight = rl.Vector2(cx + radius * math.cos(highlight_angle),
+                           cy + radius * 0.16 * math.sin(highlight_angle))
+    rl.draw_circle_v(highlight, 3.2, globe_color)
+
+    # GPS and route readiness indicators remain visible beneath the globe.
+    dot_y = rect.y + rect.height * 0.76
     dot_spacing = 25
-    dot_states = (gps_ready, route_ready, False)
-    for i, ready in enumerate(dot_states):
+    for i, ready in enumerate((gps_ready, route_ready, False)):
       dot_x = cx + (i - 1) * dot_spacing
       if ready:
         rl.draw_circle_v(rl.Vector2(dot_x, dot_y), 9, rl.Color(53, 190, 112, 65))
