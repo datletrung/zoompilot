@@ -14,7 +14,7 @@ import raylib_nb as rl
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.system.ui.lib.application import FontWeight
+from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 
@@ -93,12 +93,12 @@ def format_stop_distance(meters, is_metric):
   if is_metric:
     if meters >= 1000.0:
       return f"{meters / 1000.0:.1f} km"
-    return f"{int(round(meters / 10.0) * 10)} m"
+    return f"{int(meters)} m"
 
   feet = meters * CV.METER_TO_FOOT
   if feet >= 5280.0:
     return f"{meters * CV.METER_TO_MILE:.1f} mi"
-  return f"{int(round(feet / 50.0) * 50)} ft"
+  return f"{int(feet)} ft"
 
 
 class MapStopDistanceRenderer(Widget):
