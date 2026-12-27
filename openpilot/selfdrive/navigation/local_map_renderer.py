@@ -28,11 +28,11 @@ EGO = (SIZE // 2, int(round(SIZE * 0.75)))
 # so moving EGO does not change the forward/lateral aspect of the map.
 EGO_REFERENCE_Y = int(round(SIZE * 290.0 / 512.0))
 
-MAX_FORWARD_METERS = 1000.0
+MAX_FORWARD_METERS = 550.0
 FORWARD_EDGE_CUSHION_METERS = 0.0
 MAX_REAR_METERS = 0.0
-MAX_SIDE_METERS = 500.0
-SCREEN_CUSHION_PIXELS = 28.0
+MAX_SIDE_METERS = 200.0
+SCREEN_CUSHION_PIXELS = 12.0
 
 # Camera pitch: 90 degrees = straight down; 0 degrees = horizontal.
 CAMERA_PITCH_LOW_SPEED_DEGREES = 72.0
@@ -51,10 +51,6 @@ ZOOM_SLOW_SPEED_MPS = 2.0
 ZOOM_FAST_SPEED_MPS = 17.0
 ZOOM_IN_SMOOTHING_SECONDS = 2.0
 ZOOM_OUT_SMOOTHING_SECONDS = 1.7
-# The fine (1 m/px) layer is used for the nearest band while zoomed in.
-ZOOM_FINE_LAYER_ON = 1.45
-ZOOM_FINE_LAYER_OFF = 1.25
-
 # Route-aware camera anticipation. The renderer derives bends from the supplied
 # route geometry; no route-planner maneuver metadata is required.
 # As soon as a bend is within TURN_ANTICIPATION_DISTANCE_M the camera snaps
@@ -121,15 +117,16 @@ CASING_EXTRA_M = 4.0
 # them. Applied equally to every layer so there are no width steps at band seams.
 ROAD_WIDTH_SCALE = 0.3
 LAYER_SPECS = (
-  dict(res=1.0, half=700.0, recenter=200.0, classes=(0, 1, 2, 3), lod="full"),   # fine (zoomed in)
-  dict(res=2.0, half=1500.0, recenter=400.0, classes=(0, 1, 2, 3), lod="full"),
-  dict(res=4.0, half=3000.0, recenter=900.0, classes=(1, 2, 3), lod="medium"),
-  dict(res=8.0, half=4500.0, recenter=1000.0, classes=(2, 3), lod="far"),
+  # Single full-detail layer. Its 650 m half-extent covers the complete
+  # camera footprint, including the wider/farther high-speed POV.
+  dict(
+    res=1.0,
+    half=650.0,
+    recenter=180.0,
+    classes=(0, 1, 2, 3),
+    lod="full",
+  ),
 )
-# Forward distances (m) where the renderer switches near->mid and mid->far layers.
-BAND_FORWARD_M = (500.0, 1600.0)
-# While zoomed in, the fine layer covers the nearest band out to this distance.
-FINE_BAND_FORWARD_M = 350.0
 # Warp at N x resolution and average down (INTER_AREA). 1 = off (fastest).
 SUPERSAMPLE = 1
 LAYER_RETRY_SECONDS = 5.0
@@ -678,7 +675,6 @@ class LocalMapRenderer:
     self._last_pitch_update = None
     self._zoom = None
     self._last_zoom_update = None
-    self._use_fine_layer = False
     self._turn_anticipation = 0.0
     self._last_turn_anticipation_update = None
     self._distance_to_turn = None
@@ -814,9 +810,11 @@ class LocalMapRenderer:
             })
 
           highway = tags.get("highway")
+
+          # Keep stop-path geometry separate from visual rendering.
           if highway and highway not in {
-            "footway", "path", "cycleway", "steps", "pedestrian", "bridleway",
-            "construction", "proposed", "platform",
+            "footway", "path", "cycleway", "steps", "pedestrian",
+            "bridleway", "construction", "proposed", "platform",
           }:
             road_features.append({
               "id": int(way.id),
@@ -831,22 +829,49 @@ class LocalMapRenderer:
               "coordinates": coordinates.tolist(),
             })
 
+          # Only rasterize actual drivable roads.
+          if highway not in {
+            "motorway", "motorway_link",
+            "trunk", "trunk_link",
+            "primary", "primary_link",
+            "secondary", "secondary_link",
+            "tertiary", "tertiary_link",
+            "unclassified", "residential",
+            "living_street", "service",
+            "road",
+          }:
+            continue
+
           mercator_points = _mercator(coordinates)
           if not np.isfinite(mercator_points).all():
             continue
 
           road_class = _road_metadata(way)
+
           quantized = np.rint(
             mercator_points * EARTH_CIRCUMFERENCE
           ).astype(np.int64)
-          geometry_key = min(quantized.tobytes(), quantized[::-1].tobytes())
+
+          geometry_key = min(
+            quantized.tobytes(),
+            quantized[::-1].tobytes(),
+          )
 
           latitude = float(np.mean(coordinates[:, 1]))
-          # Simplified variants are built once while decoding the tile.
-          lod_medium = _simplify_mercator(mercator_points, 1.5, latitude)
-          lod_far = _simplify_mercator(mercator_points, 4.0, latitude)
+
+          lod_medium = _simplify_mercator(
+            mercator_points, 3.0, latitude
+          )
+          lod_far = _simplify_mercator(
+            mercator_points, 8.0, latitude
+          )
+
           records.append((
-            mercator_points, lod_medium, lod_far, road_class, geometry_key,
+            mercator_points,
+            lod_medium,
+            lod_far,
+            road_class,
+            geometry_key,
           ))
 
         for node in offline.nodes:
@@ -1275,62 +1300,31 @@ class LocalMapRenderer:
       logging.exception("mapsd renderer: could not start layer %d worker", index)
 
   def _update_layers(self, longitude, latitude, origin):
-    """Initialize and rebuild LOD layers progressively without blocking rendering."""
+    """Initialize and recenter the single full-detail layer in the background."""
 
     now = time.monotonic()
 
-    # Publish completed background builds.
-    for index in range(len(LAYER_SPECS)):
-      pending = self._layer_pending[index]
-      if pending is not None:
-        self._layers[index] = pending
-        self._layer_pending[index] = None
-        self._layer_busy[index] = False
+    # Publish a completed background build.
+    pending = self._layer_pending[0]
+    if pending is not None:
+      self._layers[0] = pending
+      self._layer_pending[0] = None
+      self._layer_busy[0] = False
 
-    # Never start another build while one is already running.
-    if any(self._layer_busy):
+    if self._layer_busy[0]:
       return
 
-    far_index = len(LAYER_SPECS) - 1
-
-    # The far layer is the initial fallback, so build it first.
-    # Crucially, this now happens in the background too.
-    if self._layers[far_index] is None:
-      if now >= self._layer_retry_time[far_index]:
-        self._start_layer_worker(far_index, longitude, latitude)
-      return
-
-    # Once far is available, initialize the higher-resolution layers.
-    # Keep one worker active at a time to limit CPU and memory contention.
-    for index in (0, 1, 2):
-      spec = LAYER_SPECS[index]
-      layer = self._layers[index]
-
-      missing = layer is None
-      needs_recenter = (
-        layer is not None
-        and float(np.linalg.norm(self._layer_offset(layer, origin)))
-        > spec["recenter"]
-      )
-
-      if (
-        (missing or needs_recenter)
-        and now >= self._layer_retry_time[index]
-      ):
-        self._start_layer_worker(index, longitude, latitude)
-        return
-
-    # Rebuild far last when it needs recentering.
-    spec = LAYER_SPECS[far_index]
-    layer = self._layers[far_index]
-
-    if (
+    spec = LAYER_SPECS[0]
+    layer = self._layers[0]
+    missing = layer is None
+    needs_recenter = (
       layer is not None
       and float(np.linalg.norm(self._layer_offset(layer, origin)))
       > spec["recenter"]
-      and now >= self._layer_retry_time[far_index]
-    ):
-      self._start_layer_worker(far_index, longitude, latitude)
+    )
+
+    if (missing or needs_recenter) and now >= self._layer_retry_time[0]:
+      self._start_layer_worker(0, longitude, latitude)
 
   def prefetch(self, route, bearing=0.0, speed_mps=None):
     """Start progressive layer initialization without blocking navigation startup."""
@@ -1345,79 +1339,34 @@ class LocalMapRenderer:
     self._update_layers(longitude, latitude, origin)
 
   def _warp_roads(self, origin, bearing, camera, zoom=1.0):
-    """Fill the screen with bands, each warped from the LOD layer suited to its distance.
+    """Warp the single full-detail road layer over the complete camera view."""
 
-    Band distances are real metres; the camera works in zoomed ground units, so
-    they are multiplied by `zoom` before converting to screen rows.
-    """
+    layer = self._layers[0]
+    if layer is None:
+      return np.full((SIZE, SIZE), BACKGROUND, dtype=np.uint8)
 
+    matrix = _layer_matrix(
+      layer, self._layer_offset(layer, origin), bearing, camera, zoom
+    )
     ss = max(1, int(SUPERSAMPLE))
-    out = np.full((SIZE * ss, SIZE * ss), BACKGROUND, dtype=np.uint8)
+    if ss > 1:
+      scale = np.diag((float(ss), float(ss), 1.0))
+      matrix = scale @ matrix
 
-    # Use the next available coarser layer when a higher-resolution layer
-    # is still being initialized in the background.
-    def available_layer(index):
-      for fallback_index in range(index, len(self._layers)):
-        layer = self._layers[fallback_index]
-        if layer is not None:
-          return layer
-      return None
-
-    if self._use_fine_layer:
-      real_edges = (BAND_FORWARD_M[1], BAND_FORWARD_M[0], FINE_BAND_FORWARD_M)
-      layers = (
-        available_layer(3),
-        available_layer(2),
-        available_layer(1),
-        available_layer(0),
-      )
-    else:
-      real_edges = (BAND_FORWARD_M[1], BAND_FORWARD_M[0])
-      layers = (
-        available_layer(3),
-        available_layer(2),
-        available_layer(1),
-      )
-
-    # Rows above y_far stay background: they would otherwise invert onto ground
-    # behind the camera.
-    visible_forward = camera["view_forward_m"]
-    rows = [int(math.ceil(max(0.0, _y_of_forward(visible_forward, camera))))]
-    for edge in real_edges:
-      row = int(_y_of_forward(min(edge * zoom, visible_forward), camera))
-      rows.append(int(min(SIZE, max(rows[-1], row))))
-    rows.append(SIZE)
-
-    scale = np.diag((float(ss), float(ss), 1.0))
-    for layer, row_start, row_end in zip(layers, rows[:-1], rows[1:]):
-      if layer is None or row_end <= row_start:
-        continue
-      matrix = _layer_matrix(
-        layer, self._layer_offset(layer, origin), bearing, camera, zoom
-      )
-      shift = np.array([
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, -float(row_start * ss)],
-        [0.0, 0.0, 1.0],
-      ], dtype=np.float64)
-      warped = cv2.warpPerspective(
-        layer["img"],
-        shift @ scale @ matrix,
-        (SIZE * ss, (row_end - row_start) * ss),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=BACKGROUND,
-      )
-
-      # Restore categorical road colors after interpolation.
-      # This prevents blended pixels from becoming the route color (128).
-      warped = _quantize_road_pixels(warped)
-
-      out[row_start * ss:row_end * ss] = warped
+    warped = cv2.warpPerspective(
+      layer["img"],
+      matrix,
+      (SIZE * ss, SIZE * ss),
+      flags=cv2.INTER_LINEAR,
+      borderMode=cv2.BORDER_CONSTANT,
+      borderValue=BACKGROUND,
+    )
+    warped = _quantize_road_pixels(warped)
 
     if ss > 1:
-      out = cv2.resize(out, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
-    return out
+      warped = cv2.resize(warped, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+
+    return warped
 
   # ---------------------------------------------------------------------------
   # GPS prediction, smoothing and camera pitch
@@ -1744,8 +1693,6 @@ class LocalMapRenderer:
       )
       self._zoom = math.exp(log_zoom)
 
-    # Fine-layer selection happens in render() from the final (turn-adjusted) zoom.
-
     return (
       predicted_longitude,
       predicted_latitude,
@@ -1936,13 +1883,6 @@ class LocalMapRenderer:
       pitch_degrees,
       zoom,
     )
-
-    # Choose the fine (1 m/px) layer from the final zoom, including turn zoom,
-    # with hysteresis so it does not flicker.
-    if self._use_fine_layer:
-      self._use_fine_layer = zoom >= ZOOM_FINE_LAYER_OFF
-    else:
-      self._use_fine_layer = zoom >= ZOOM_FINE_LAYER_ON
 
     camera = _camera_cached(int(round(pitch_degrees * 10)))
     origin = _mercator(
