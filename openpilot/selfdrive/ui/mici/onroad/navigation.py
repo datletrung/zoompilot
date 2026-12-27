@@ -1,4 +1,5 @@
 import itertools
+import math
 import json
 import platform
 import time
@@ -130,15 +131,14 @@ class NavigationPanel(Widget):
       previous = None
       for segment in range(49):
         angle = segment * 2.0 * 3.141592653589793 / 48
-        point = rl.Vector2(cx + ring_rx * __import__('math').cos(angle),
-                           cy + ring_y + ring_ry * __import__('math').sin(angle))
+        point = rl.Vector2(cx + ring_rx * math.cos(angle),
+                           cy + ring_y + ring_ry * math.sin(angle))
         if previous is not None:
           rl.draw_line_ex(previous, point, 1.3, faint_color)
         previous = point
 
     # Rotating meridians. Their horizontal radius changes with time to create a globe-turning effect.
     elapsed = rl.get_time()
-    import math
     rotation = elapsed * 1.15
     for meridian in range(3):
       phase = rotation + meridian * math.pi / 3
