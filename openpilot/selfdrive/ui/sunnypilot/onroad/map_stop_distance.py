@@ -146,23 +146,36 @@ class MapStopDistanceRenderer(Widget):
     x = rect.x + (rect.width - total_width) / 2.0
     y = rect.y + 12.0 * scale
 
-    # Minimal traffic-light glyph: three small colored lamps, no housing or badge.
-    lamp_radius = 4.5 * scale
+    # Compact traffic-light housing: black face, thin light outline, no stem.
+    lamp_radius = 4.0 * scale
     lamp_x = x + icon_w / 2.0
-    lamp_spacing = 11.0 * scale
+    housing_w = 20.0 * scale
+    housing_h = 34.0 * scale
+    housing_x = lamp_x - housing_w / 2.0
+    housing_y = y + 1.0 * scale
+    border = 1.5 * scale
+
+    housing = rl.Rectangle(housing_x, housing_y, housing_w, housing_h)
+    rl.draw_rectangle_rec(housing, rl.Color(0, 0, 0, 255))
+
+    # Draw the outline as four thin rectangles for consistent raylib bindings.
+    outline = rl.Color(205, 210, 218, 255)
+    rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y, housing_w, border), outline)
+    rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y + housing_h - border,
+                                       housing_w, border), outline)
+    rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y, border, housing_h), outline)
+    rl.draw_rectangle_rec(rl.Rectangle(housing_x + housing_w - border, housing_y,
+                                       border, housing_h), outline)
+
     lamp_colors = (
       rl.Color(235, 82, 82, 255),
       rl.Color(245, 190, 72, 255),
       rl.Color(90, 190, 125, 255),
     )
+    lamp_spacing = 10.0 * scale
     for i, color in enumerate(lamp_colors):
-      lamp_y = y + lamp_radius + i * lamp_spacing
+      lamp_y = housing_y + 7.0 * scale + i * lamp_spacing
       rl.draw_circle_v(rl.Vector2(lamp_x, lamp_y), lamp_radius, color)
-
-    # Small stem, matching the simple flat icon treatment.
-    stem = rl.Rectangle(lamp_x - 1.5 * scale, y + icon_h - 2.0 * scale,
-                        3.0 * scale, 4.0 * scale)
-    rl.draw_rectangle_rec(stem, rl.Color(210, 215, 220, 230))
 
     text_y = y + (icon_h - text_measure.y) / 2.0
     rl.draw_text_ex(
