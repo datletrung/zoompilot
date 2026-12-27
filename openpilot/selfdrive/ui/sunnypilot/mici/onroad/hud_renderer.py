@@ -31,8 +31,9 @@ class HudRendererSP(HudRenderer):
 
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)
-    self.blind_spot_indicators.render(rect)
+    # Keep Map Stop underneath the other sunnypilot HUD indicators.
     self.map_stop_distance_renderer.render(rect)
+    self.blind_spot_indicators.render(rect)
 
   def left_blind_spot_detected(self) -> bool:
     return self.blind_spot_indicators.left_detected
