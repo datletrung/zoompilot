@@ -62,24 +62,11 @@ def _fold_speed_limit_sources(params: Params) -> None:
     cloudlog.exception("params_migration_zp: SpeedLimitPolicy fold failed, retrying next boot")
 
 
-def _migrate_red_light_assist_mode(params: Params) -> None:
-  # Preserve an existing enabled RedLightAssist as Model Stop. The legacy boolean is no
-  # longer read after this one-time migration; the four-mode selector owns the feature.
-  marker = "RedLightAssistModeMigrated"
-  if params.get_bool(marker):
-    return
-  try:
-    if params.get_bool("RedLightAssist"):
-      params.put("RedLightAssistMode", 1, block=True)
-    params.put_bool(marker, True, block=True)
-  except Exception:
-    cloudlog.exception("params_migration_zp: red-light-assist mode migration failed, retrying next boot")
-
-
 def _migrate_red_light_assist_to_map_only(params: Params) -> None:
-  # All prior modes now use the map-only assist. Model Stop and Model + Map Stop
-  # migrate to enabled map stop; Off remains off. This marker is separate from
-  # the older mode migration so existing installs receive this conversion once.
+  # Existing installs used either the original boolean or the later mode selector.
+  # When the mode migration marker exists, collapse every non-Off mode to enabled;
+  # otherwise preserve the original boolean. The new map-only choice is then stored
+  # in RedLightAssist and this migration never overwrites later driver changes.
   marker = "RedLightAssistMapOnlyMigrated"
   if params.get_bool(marker):
     return
@@ -98,7 +85,6 @@ def _migrate_red_light_assist_to_map_only(params: Params) -> None:
 
 
 def run_migration_zp(params: Params) -> None:
-  _migrate_red_light_assist_mode(params)
   _migrate_red_light_assist_to_map_only(params)
   _migrate_e2e_assists_on(params)
   _migrate_lane_center_ui(params)

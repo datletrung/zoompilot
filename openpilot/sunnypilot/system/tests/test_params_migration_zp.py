@@ -99,30 +99,6 @@ class TestSpeedLimitSourceFold(OpenpilotTestCase):
 
 
 
-class TestRedLightAssistModeMigration(OpenpilotTestCase):
-  """The old enabled boolean becomes Model Stop once; later choices are preserved."""
-
-  def test_legacy_enabled_becomes_model_stop(self):
-    params = Params()
-    params.put_bool("RedLightAssist", True, block=True)
-    run_migration_zp(params)
-    assert params.get("RedLightAssistMode") == "1"
-    assert params.get_bool("RedLightAssistModeMigrated")
-
-  def test_legacy_disabled_stays_off(self):
-    params = Params()
-    params.put_bool("RedLightAssist", False, block=True)
-    run_migration_zp(params)
-    assert params.get("RedLightAssistMode") == "0"
-    assert params.get_bool("RedLightAssistModeMigrated")
-
-  def test_migration_does_not_overwrite_later_mode_choice(self):
-    params = Params()
-    params.put_bool("RedLightAssistModeMigrated", True, block=True)
-    params.put("RedLightAssistMode", 3, block=True)
-    run_migration_zp(params)
-    assert params.get("RedLightAssistMode") == "3"
-
 class TestMapOnlyRedLightAssistMigration(OpenpilotTestCase):
   """Prior model/map modes collapse into the map-only assist exactly once."""
 

@@ -391,7 +391,6 @@ class ModelsLayout(Widget):
     live_delay: bool = self.delay_control.action_item.switched
     self.blendful_toggle.action_item.set_selected_button(int(ui_state.params.get_bool("Blendful")))
     self.big_smoothing_toggle.action_item.set_selected_button(int(ui_state.params.get_bool("BigModelSmoothing")))
-    self.red_light_assist_toggle.action_item.set_selected_button(int(ui_state.params.get_bool("RedLightAssist")))
 
     new_step = int(round(100 / CV.MPH_TO_KPH)) if ui_state.is_metric else 100
     if self.lane_turn_value_control.action_item is not None and self.lane_turn_value_control.action_item.value_change_step != new_step:
