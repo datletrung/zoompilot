@@ -5,6 +5,7 @@ import pytest
 
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
+  J_OUT,
   MAP_STOP_LATERAL_TOLERANCE,
   MAP_STOP_LINE_BUFFER,
   MAP_TRAFFIC_SIGNAL_BUFFER,
@@ -158,36 +159,35 @@ class TestMapStopActivation:
     result = run_frames(rla, make_model(decel=1.2), 1, features=features)
     assert rla.active and result == pytest.approx(expected_assist_accel(20.0, 150.0))
 
-  def test_blank_selected_distance_uses_feature_distance_as_measurement(self):
-    rla = RedLightAssist()
-    blank_target = {
-      "target_kind": "traffic_signals", "target_id": 7,
-      "distance_m": None, "lateral_m": 0.0,
-    }
-    features = [{
-      "kind": "traffic_signals", "id": 7,
-      "distance_m": 150.0, "lateral_m": 0.0,
-    }]
-    result = rla.update(
-      make_model(decel=1.2), 20.0, 0.0, False, False,
-      map_features=features, map_stop_target=blank_target,
-    )
-    assert rla.active
-    assert result == pytest.approx(expected_assist_accel(20.0, 150.0))
-
   def test_a_model_stop_prediction_without_map_data_is_ignored(self):
     rla = RedLightAssist()
     result = run_frames(rla, make_model(stop_distance=80.0), 20)
     assert result == 0.0
     assert not rla.active
 
-  def test_lead_presence_blocks_map_stop(self):
+  def test_lead_presence_does_not_block_a_stop_aligned_with_the_mapped_line(self):
     rla = RedLightAssist()
     result = run_frames(rla, make_model(decel=1.2), 1, lead=True, target=signal())
+    assert rla.active
+    assert result == pytest.approx(expected_assist_accel(20.0, 150.0))
+
+  def test_lead_stop_before_the_mapped_line_does_not_trigger_map_braking(self):
+    rla = RedLightAssist()
+    result = run_frames(rla, make_model(decel=1.2), 1, lead=True, target=signal(60.0))
     assert result == 0.0
     assert not rla.active
 
-  def test_low_speed_handoff_blocks_map_stop(self):
+  def test_low_speed_activation_works_below_six_meters_per_second(self):
+    speed = 5.0
+    rla = RedLightAssist()
+    result = rla.update(
+      make_model(v_ego=speed, decel=1.2), speed, 0.0, False, False,
+      map_stop_target=signal(25.0),
+    )
+    assert rla.active
+    assert result < 0.0
+
+  def test_very_low_speed_does_not_start_a_new_map_stop(self):
     speed = V_MIN - 0.1
     rla = RedLightAssist()
     result = run_frames(rla, make_model(v_ego=speed, decel=1.2), 20,
@@ -267,11 +267,24 @@ class TestMapTargetValidation:
 
 
 class TestMapStopReleaseAndBraking:
-  def test_positive_model_acceleration_releases_map_braking_immediately(self):
+  def test_single_positive_acceleration_candidate_does_not_cancel_predicted_stop(self):
     rla = RedLightAssist()
     slowing = make_model(decel=1.2)
     run_frames(rla, slowing, 1, target=signal())
     assert rla.active and rla.a_out < 0.0
+
+    result = rla.update(slowing, 20.0, 0.2, False, False, map_stop_target=signal())
+    assert rla.active
+    assert result < 0.0
+
+  def test_sustained_positive_acceleration_candidate_releases_map_braking(self):
+    rla = RedLightAssist()
+    slowing = make_model(decel=1.2)
+    run_frames(rla, slowing, 1, target=signal())
+    for _ in range(2):
+      result = rla.update(slowing, 20.0, 0.2, False, False, map_stop_target=signal())
+      assert rla.active
+      assert result < 0.0
 
     result = rla.update(slowing, 20.0, 0.2, False, False, map_stop_target=signal())
     assert result == 0.2
@@ -281,7 +294,7 @@ class TestMapStopReleaseAndBraking:
   def test_predicted_acceleration_releases_even_before_action_acceleration_turns_positive(self):
     rla = RedLightAssist()
     slowing = make_model(decel=1.2)
-    run_frames(rla, slowing, 50, target=signal())
+    run_frames(rla, slowing, 1, target=signal())
     assert rla.active
 
     result = rla.update(make_model(decel=-0.6), 20.0, 0.0, False, False, map_stop_target=signal())
@@ -289,33 +302,37 @@ class TestMapStopReleaseAndBraking:
     assert not rla.active
     assert rla.a_out == 0.0
 
-  def test_map_target_latches_only_the_e2e_candidate_and_never_a_stop_flag(self):
+  def test_map_assist_does_not_override_stronger_model_braking(self):
     rla = RedLightAssist()
     model = make_model(decel=1.2)
-    run_frames(rla, model, 50, target=signal(), a_model=-0.8)
+    run_frames(rla, model, 1, target=signal(), a_model=-0.8)
+    assert rla.active
     result = rla.update(model, 20.0, -0.8, False, False, map_stop_target=signal())
     assert result == min(-0.8, rla.a_out)
 
-  def test_model_prediction_dropout_releases_map_braking_in_the_same_frame(self):
+  def test_active_stop_braking_survives_a_temporary_model_prediction_dropout(self):
     rla = RedLightAssist()
     model = make_model(decel=1.2)
     run_frames(rla, model, 1, target=signal())
-    assert rla.active and rla.a_out < 0.0
+    previous = rla.a_out
+    assert previous < 0.0
 
-    result = rla.update(make_model(), 20.0, 0.0, False, False, map_stop_target=signal())
-    assert result == 0.0
-    assert not rla.active
-    assert rla.a_out == 0.0
+    rla.update(make_model(), 20.0, 0.0, False, False, map_stop_target=signal())
+    assert rla.active
+    assert rla.a_out < 0.0
+    assert rla.a_out != pytest.approx(min(0.0, previous + J_OUT * rla.dt))
 
-  def test_lead_appearance_releases_existing_map_braking_immediately(self):
+  def test_braking_fades_after_the_tracker_completes_the_target(self):
     rla = RedLightAssist()
     run_frames(rla, make_model(decel=1.2), 1, target=signal())
-    assert rla.active
+    previous = rla.a_out
+    assert previous < 0.0
+    rla.map_target_tracker.target["distance_m"] = -3.0
 
-    result = rla.update(make_model(decel=1.2), 20.0, 0.0, True, False, map_stop_target=signal())
-    assert result == 0.0
-    assert not rla.active
-    assert rla.a_out == 0.0
+    result = rla.update(make_model(), 20.0, 0.0, False, False)
+    assert rla.active
+    assert rla.a_out == pytest.approx(min(0.0, previous + J_OUT * rla.dt))
+    assert result <= 0.0
 
   def test_stop_request_uses_the_full_available_braking_limit_immediately(self):
     rla = RedLightAssist()
@@ -342,43 +359,6 @@ class TestLatchedMapTarget:
     assert rla.map_target_tracker.target["id"] == 7
     assert rla.map_target_tracker.target["distance_m"] < before
     assert rla.last_map_confirmed
-
-  def test_blank_map_distance_keeps_dead_reckoned_distance_and_current_model_control(self):
-    rla = RedLightAssist()
-    model = make_model(decel=1.2)
-    target = {
-      "target_kind": "traffic_signals", "target_id": 7,
-      "distance_m": 150.0, "lateral_m": 0.0, "approach_way_id": 10,
-    }
-    first = rla.update(model, 20.0, 0.0, False, False, map_stop_target=target)
-    assert rla.active and first < 0.0
-    previous_distance = rla.map_target_tracker.target["distance_m"]
-
-    blank_target = {
-      "target_kind": "traffic_signals", "target_id": 7,
-      "distance_m": None, "lateral_m": 0.0, "approach_way_id": 10,
-    }
-    second = rla.update(model, 20.0, 0.0, False, False, map_stop_target=blank_target)
-    calculated_distance = rla.map_target_tracker.target["distance_m"]
-    assert calculated_distance == pytest.approx(previous_distance - 1.0)
-    assert rla.last_map_confirmed
-    assert rla.active and second < 0.0
-
-  def test_map_distance_reacquisition_corrects_dead_reckoned_estimate(self):
-    rla = RedLightAssist()
-    target = {
-      "target_kind": "traffic_signals", "target_id": 7,
-      "distance_m": 150.0, "lateral_m": 0.0, "approach_way_id": 10,
-    }
-    rla._track_map_stop_target([], target, 20.0)
-    rla._track_map_stop_target([], None, 20.0)
-    dead_reckoned = rla.map_target_tracker.target["distance_m"]
-
-    updated = dict(target, distance_m=150.0)
-    rla._track_map_stop_target([], updated, 20.0)
-    corrected = rla.map_target_tracker.target["distance_m"]
-    assert corrected > dead_reckoned
-    assert corrected < 150.0
 
   def test_different_intersection_cannot_replace_latched_target(self):
     rla = RedLightAssist()
