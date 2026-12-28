@@ -40,6 +40,8 @@ class MapRenderWorker:
     self._tracker = None
     self._prefetched_revision = -1
     self._retry_at = 0.0
+    self._last_diag_log = 0.0
+    self._last_success_log = 0.0
     self._closed = False
     self._thread = threading.Thread(target=self._run, name="mapsd-renderer", daemon=True)
     self._thread.start()
@@ -91,11 +93,6 @@ class MapRenderWorker:
         continue
 
       route = snapshot["route"]
-      if len(route) < 2:
-        with self._condition:
-          if epoch == self._epoch:
-            self._image, self._timestamp = self.blank_image, 0
-        continue
 
       try:
         if self._renderer is None:
@@ -105,9 +102,11 @@ class MapRenderWorker:
 
         revision = snapshot["route_revision"]
         if revision != self._prefetched_revision:
-          from openpilot.selfdrive.navigation.route import RouteTracker
-          self._tracker = RouteTracker(route)
-          cloudlog.info("mapsd: renderer prefetching offline map tiles")
+          self._tracker = RouteTracker(route) if len(route) >= 2 else None
+          if len(route) >= 2:
+            cloudlog.info(f"mapsd: renderer prefetching route tiles ({len(route)} route points)")
+          else:
+            cloudlog.info("mapsd: no navigation route; rendering offline map around GPS position")
           self._renderer.prefetch(route)
           self._prefetched_revision = revision
 
@@ -142,8 +141,31 @@ class MapRenderWorker:
               if epoch == self._epoch and not newer_pending:
                 self._image = image
                 self._timestamp = snapshot["log_mono_time"]
+            now = time.monotonic()
+            if now - self._last_success_log >= 10.0:
+              self._last_success_log = now
+              stats = getattr(self._renderer, "last_render_stats", {})
+              cloudlog.info(
+                "mapsd: map frame published route_points=%d tiles=%s roads=%s "
+                "render_ms=%s gps=(%.6f,%.6f) speed=%.1f",
+                len(route), stats.get("tile_count"), stats.get("road_count"),
+                round(stats.get("total_ms", 0.0), 1),
+                snapshot["longitude"], snapshot["latitude"], snapshot["speed_mps"],
+              )
             continue
           cloudlog.warning(f"mapsd: renderer returned unexpected image shape {image.shape}")
+
+        now = time.monotonic()
+        if now - self._last_diag_log >= 5.0:
+          self._last_diag_log = now
+          stats = getattr(self._renderer, "last_render_stats", {}) if self._renderer is not None else {}
+          cloudlog.warning(
+            "mapsd: renderer produced no valid map frame valid=%s image_none=%s "
+            "route_points=%d tiles=%s roads=%s gps=(%.6f,%.6f) bearing=%.1f",
+            valid, image is None, len(route), stats.get("tile_count"),
+            stats.get("road_count"), snapshot["longitude"], snapshot["latitude"],
+            snapshot["bearing"],
+          )
 
       except Exception:
         cloudlog.exception("mapsd.render_failed")
@@ -353,6 +375,9 @@ class MapsD:
     self.route = np.empty((0, 2), dtype=np.float64)
     self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
     self.stop_worker = StopFeatureWorker(self.mem_params)
+    self._last_gps_diag_log = 0.0
+    self._last_gps_success_log = 0.0
+    self._gps_status = "not checked"
 
     self.blank_image = np.zeros((SIZE, SIZE), dtype=np.uint8)
 
@@ -419,11 +444,15 @@ class MapsD:
 
   def _get_gps(self, sm):
     """Get a usable GPS fix, or return None if GPS is not ready."""
+    def unavailable(reason):
+      self._gps_status = reason
+      return None
+
     try:
       source = latest_gps_source(sm)
 
       if source is None:
-        return None
+        return unavailable("no GPS source has published")
 
       gps = sm[source]
 
@@ -434,39 +463,40 @@ class MapsD:
       gps_timestamp_ms = gps.unixTimestampMillis
 
       if longitude is None or latitude is None:
-        return None
+        return unavailable(f"{source} has invalid coordinates")
 
       if not (-180.0 <= longitude <= 180.0):
-        return None
+        return unavailable(f"{source} longitude out of range: {longitude}")
 
       if not (-90.0 <= latitude <= 90.0):
-        return None
+        return unavailable(f"{source} latitude out of range: {latitude}")
 
       if bearing is None or speed_mps is None:
-        return None
+        return unavailable(f"{source} bearing or speed is invalid")
 
       try:
         gps_timestamp_ms = int(gps_timestamp_ms)
       except (TypeError, ValueError, OverflowError):
-        return None
+        return unavailable(f"{source} GPS timestamp is invalid")
 
       if gps_timestamp_ms <= 0:
-        return None
+        return unavailable(f"{source} GPS timestamp is not positive")
       gps_age = time.time() - gps_timestamp_ms / 1000.0
       if (not np.isfinite(gps_age) or gps_age < -1.0
           or gps_age > STOP_FEATURE_MAX_GPS_AGE_SECONDS):
-        return None
+        return unavailable(f"{source} GPS fix is stale or future-dated (age={gps_age:.2f}s)")
 
       # Validate the messaging timestamp separately. This is a monotonic
       # timestamp used for VisionIPC synchronization, not GPS age prediction.
       try:
         log_mono_time = int(sm.logMonoTime[source])
       except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
-        return None
+        return unavailable(f"{source} messaging monotonic timestamp is unavailable")
 
       if log_mono_time <= 0:
-        return None
+        return unavailable(f"{source} messaging monotonic timestamp is not positive")
 
+      self._gps_status = f"{source} valid (age={gps_age:.2f}s)"
       return (
         source,
         longitude,
@@ -477,9 +507,9 @@ class MapsD:
         log_mono_time,
       )
 
-    except Exception:
+    except Exception as e:
       # GPS services may not have published their first message yet.
-      return None
+      return unavailable(f"GPS validation raised {type(e).__name__}: {e}")
 
   def update(self, sm) -> tuple[np.ndarray, int]:
     """Queue stop-feature matching and map rendering without blocking on either."""
@@ -487,6 +517,13 @@ class MapsD:
     self._update_route(sm)
     gps_data = self._get_gps(sm)
     if gps_data is None:
+      now = time.monotonic()
+      if now - self._last_gps_diag_log >= 5.0:
+        self._last_gps_diag_log = now
+        cloudlog.warning(
+          "mapsd: no usable GPS; clearing map and stop overlay: %s route_points=%d",
+          self._gps_status, len(self.route),
+        )
       self.stop_worker.clear()
       self.renderer_worker.clear()
       return self.renderer_worker.get_frame()
@@ -495,6 +532,15 @@ class MapsD:
       gps_source, longitude, latitude, bearing, speed_mps,
       gps_timestamp_ms, log_mono_time,
     ) = gps_data
+    now = time.monotonic()
+    if now - self._last_gps_success_log >= 10.0:
+      self._last_gps_success_log = now
+      cloudlog.info(
+        "mapsd: GPS active source=%s status=%s route_points=%d "
+        "position=(%.6f,%.6f) bearing=%.1f speed=%.1f",
+        gps_source, self._gps_status, len(self.route), longitude, latitude,
+        bearing, speed_mps,
+      )
 
     # Stop-feature lookup runs independently; expensive road projection never
     # blocks this 20 Hz map-frame loop.
