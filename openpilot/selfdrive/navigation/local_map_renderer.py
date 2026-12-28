@@ -161,6 +161,10 @@ FRAME_BUDGET_MS = 1000.0 / TARGET_RENDER_FPS
 RENDER_STATS_WINDOW = 120
 RENDER_STATS_LOG_INTERVAL_SECONDS = 5.0
 
+# Traffic-light markers ease in/out instead of popping as the query window changes.
+STOP_OVERLAY_FADE_IN_SECONDS = 0.22
+STOP_OVERLAY_FADE_OUT_SECONDS = 0.28
+
 # Road hierarchy: 0 = local/service, 1 = residential/collector,
 # 2 = arterial, 3 = major/highway.
 ROAD_COLORS = {
@@ -676,6 +680,8 @@ class LocalMapRenderer:
     self._stop_feature_cache = OrderedDict()
     self._road_feature_cache = OrderedDict()
     self._stop_target_tracker = StopTargetTracker()
+    self._stop_overlay_fades = {}
+    self._stop_overlay_fade_time = time.monotonic()
     self._tile_lock = threading.Lock()
 
     # LOD raster layers and their background rebuild state.
@@ -1095,12 +1101,58 @@ class LocalMapRenderer:
 
     return sorted(markers, key=lambda item: item["distance_m"])
 
+  def _update_stop_overlay_fades(self, features, now=None):
+    """Keep recently visible signals briefly so their markers can fade out."""
+    now = time.monotonic() if now is None else float(now)
+    dt = max(0.0, now - self._stop_overlay_fade_time)
+    self._stop_overlay_fade_time = now
+
+    visible = {}
+    for feature in features or ():
+      key = (feature.get("kind"), feature.get("id"))
+      if key[1] is None:
+        key = (key[0], feature.get("longitude"), feature.get("latitude"))
+      visible[key] = feature
+
+    for key, feature in visible.items():
+      state = self._stop_overlay_fades.get(key)
+      if state is None:
+        # Start transparent even if the renderer was idle before this feature
+        # entered the view.
+        state = {"feature": dict(feature), "alpha": 0.0, "new": True}
+        self._stop_overlay_fades[key] = state
+      else:
+        state["feature"] = dict(feature)
+
+    faded = []
+    for key, state in list(self._stop_overlay_fades.items()):
+      appearing = key in visible
+      if appearing and state.pop("new", False):
+        pass
+      else:
+        duration = STOP_OVERLAY_FADE_IN_SECONDS if appearing else STOP_OVERLAY_FADE_OUT_SECONDS
+        step = dt / max(0.01, duration)
+        state["alpha"] = min(1.0, state["alpha"] + step) if appearing else max(0.0, state["alpha"] - step)
+
+      if state["alpha"] <= 0.0 and not appearing:
+        del self._stop_overlay_fades[key]
+        continue
+
+      marker = dict(state["feature"])
+      marker["_overlay_alpha"] = state["alpha"]
+      faded.append(marker)
+
+    return faded
+
   def _draw_stop_feature_overlay(self, image, features, longitude, latitude, bearing, camera, zoom):
     """Draw mapped traffic-light symbols; confirmed, inferred and unknown differ."""
     angle = math.radians(float(bearing))
     sin_b, cos_b = math.sin(angle), math.cos(angle)
 
     for feature in features or ():
+      alpha = min(1.0, max(0.0, float(feature.get("_overlay_alpha", 1.0))))
+      if alpha <= 0.0:
+        continue
       try:
         east, north = _geo_to_local(
           feature["longitude"], feature["latitude"], longitude, latitude,
@@ -1131,6 +1183,10 @@ class LocalMapRenderer:
       half_height = height // 2
       x0, y0 = center_x - half_width, center_y - half_height
       x1, y1 = center_x + half_width, center_y + half_height
+
+      # Blend the complete marker, including its dark housing, against the map.
+      # This prevents the housing background from popping in ahead of the icon.
+      marker_background = image.copy() if alpha < 1.0 else None
 
       association = feature.get("association", "unassociated")
       if association == "way_member":
@@ -1163,6 +1219,9 @@ class LocalMapRenderer:
         image, (center_x, y1), (center_x, y1 + max(2, int(round(4 * scale)))),
         frame, 1, cv2.LINE_AA,
       )
+      if marker_background is not None:
+        blended = cv2.addWeighted(image, alpha, marker_background, 1.0 - alpha, 0.0)
+        image[:] = blended
 
 
 
@@ -2161,13 +2220,16 @@ class LocalMapRenderer:
           predicted_longitude, predicted_latitude, render_bearing,
           max_distance_m=250.0, route=route,
         )
-        self._draw_stop_feature_overlay(
-          image, stop_markers, predicted_longitude, predicted_latitude,
-          render_bearing, camera, zoom,
-        )
-        stop_marker_count = len(stop_markers)
       except Exception:
         logging.exception("mapsd renderer: traffic-signal overlay failed")
+        stop_markers = []
+
+      faded_stop_markers = self._update_stop_overlay_fades(stop_markers)
+      self._draw_stop_feature_overlay(
+        image, faded_stop_markers, predicted_longitude, predicted_latitude,
+        render_bearing, camera, zoom,
+      )
+      stop_marker_count = len(stop_markers)
 
     _draw_vehicle(image)
     route_draw_ms = (time.perf_counter() - stage_start) * 1000.0

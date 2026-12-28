@@ -22,6 +22,8 @@ STOP_TARGET_MAX_AGE = 1.0
 STOP_TARGET_MAX_DISTANCE = 250.0
 STOP_TARGET_MAX_LATERAL = 12.0
 STOP_SPEED_THRESHOLD = 0.3  # m/s; hide the badge at a standstill.
+STOP_TARGET_FADE_IN_SECONDS = 0.22
+STOP_TARGET_FADE_OUT_SECONDS = 0.28
 
 STOP_TARGET_LABELS = {
   "traffic_signals": "TRAFFIC LIGHT",
@@ -113,13 +115,29 @@ class MapStopDistanceRenderer(Widget):
     super().__init__()
     self._mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
     self._target = None
+    self._target_alpha = 0.0
+    self._last_fade_update = time.monotonic()
     self._assist_active = False
     self._font_bold = gui_app.font(FontWeight.BOLD)
 
+  def _update_target_fade(self, target):
+    """Fade the complete HUD cue while retaining its last frame during fade-out."""
+    now = time.monotonic()
+    dt = max(0.0, now - self._last_fade_update)
+    self._last_fade_update = now
+
+    if target is not None:
+      self._target = target
+      self._target_alpha = min(1.0, self._target_alpha + dt / STOP_TARGET_FADE_IN_SECONDS)
+    else:
+      self._target_alpha = max(0.0, self._target_alpha - dt / STOP_TARGET_FADE_OUT_SECONDS)
+      if self._target_alpha <= 0.0:
+        self._target = None
+
   def update(self):
     if not ui_state.received_since_started("carState"):
-      self._target = None
       self._assist_active = False
+      self._update_target_fade(None)
       return
 
     assist_active = (
@@ -129,13 +147,15 @@ class MapStopDistanceRenderer(Widget):
 
     self._assist_active = bool(assist_active)
     target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
-    self._target = target if should_display_stop_target(
+    visible_target = target if should_display_stop_target(
       target, ui_state.sm["carState"].vEgo,
     ) else None
+    self._update_target_fade(visible_target)
 
   def _render(self, rect: rl.Rectangle):
     target = self._target
-    if target is None:
+    alpha = self._target_alpha
+    if target is None or alpha <= 0.0:
       return
 
     # Small, borderless HUD cue, sized similarly to the Chestnut status icon.
@@ -151,11 +171,11 @@ class MapStopDistanceRenderer(Widget):
 
     color_state = stop_target_text_color(target["state"], self._assist_active)
     if color_state == "green":
-      distance_color = rl.Color(0x80, 0xd8, 0xa6, 0xff)
+      distance_color = rl.fade(rl.Color(0x80, 0xd8, 0xa6, 0xff), alpha)
     elif color_state == "amber":
-      distance_color = rl.Color(255, 198, 92, 255)
+      distance_color = rl.fade(rl.Color(255, 198, 92, 255), alpha)
     else:
-      distance_color = rl.WHITE
+      distance_color = rl.fade(rl.WHITE, alpha)
 
     text_size = int(36 * scale)
     text_measure = measure_text_cached(self._font_bold, distance_text, text_size)
@@ -176,10 +196,10 @@ class MapStopDistanceRenderer(Widget):
     border = 1.5 * scale
 
     housing = rl.Rectangle(housing_x, housing_y, housing_w, housing_h)
-    rl.draw_rectangle_rec(housing, rl.Color(0, 0, 0, 255))
+    rl.draw_rectangle_rec(housing, rl.fade(rl.Color(0, 0, 0, 255), alpha))
 
     # Draw the outline as four thin rectangles for consistent raylib bindings.
-    outline = rl.Color(205, 210, 218, 255)
+    outline = rl.fade(rl.Color(205, 210, 218, 255), alpha)
     rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y, housing_w, border), outline)
     rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y + housing_h - border,
                                        housing_w, border), outline)
@@ -187,11 +207,11 @@ class MapStopDistanceRenderer(Widget):
     rl.draw_rectangle_rec(rl.Rectangle(housing_x + housing_w - border, housing_y,
                                        border, housing_h), outline)
 
-    lamp_colors = (
+    lamp_colors = tuple(rl.fade(color, alpha) for color in (
       rl.Color(235, 82, 82, 255),
       rl.Color(245, 190, 72, 255),
       rl.Color(90, 190, 125, 255),
-    )
+    ))
     lamp_spacing = 10.0 * scale
     for i, color in enumerate(lamp_colors):
       lamp_y = housing_y + 7.0 * scale + i * lamp_spacing
