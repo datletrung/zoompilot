@@ -227,7 +227,16 @@ def _select_road_path(roads, origin, bearing):
   min_alignment = math.cos(math.radians(ROAD_MATCH_MAX_HEADING_ERROR_DEG))
   best = None
 
+  # Same for every road, so compute once.
+  lat_pad = ROAD_MATCH_MAX_LATERAL_M / (math.pi / 180.0 * EARTH_RADIUS_M)
+  lon_pad = lat_pad / max(abs(math.cos(math.radians(origin[1]))), 0.01)
+
   for road in roads:
+    # Cheap rejection with the bounds cached at tile load, before any NumPy work.
+    bbox = road.get("bbox")
+    if bbox is not None and (bbox[0] > origin[0] + lon_pad or bbox[2] < origin[0] - lon_pad
+                             or bbox[1] > origin[1] + lat_pad or bbox[3] < origin[1] - lat_pad):
+      continue
     try:
       coordinates = np.asarray(road.get("coordinates", ()), dtype=np.float64)
     except (TypeError, ValueError, AttributeError):
@@ -239,8 +248,6 @@ def _select_road_path(roads, origin, bearing):
 
     # Most ways in the surrounding quarter-degree tiles cannot possibly be the current road.
     # Reject their bounding boxes before allocating local geometry or scanning segments.
-    lat_pad = ROAD_MATCH_MAX_LATERAL_M / (math.pi / 180.0 * EARTH_RADIUS_M)
-    lon_pad = lat_pad / max(abs(math.cos(math.radians(origin[1]))), 0.01)
     if (coordinates[:, 0].min() > origin[0] + lon_pad
         or coordinates[:, 0].max() < origin[0] - lon_pad
         or coordinates[:, 1].min() > origin[1] + lat_pad

@@ -96,6 +96,7 @@ class LongitudinalPlannerSP:
     self.v_ego = 0.
     self.stop_hold = StopHold()
     self.red_light_assist = RedLightAssist(dt=DT_MDL)
+    self._stop_sample_speed = 0.0
     self.red_light_assist_active = False
     self.params = Params()
     self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
@@ -233,8 +234,12 @@ class LongitudinalPlannerSP:
       if age < 0.0 or age > 1.5:
         return []
       features = payload.get("features", [])
-      return features if isinstance(features, list) else []
-    except (TypeError, ValueError, AttributeError):
+      if not isinstance(features, list):
+        return []
+      # Advance a re-read sample by the distance driven since it was published.
+      travelled = self._stop_sample_speed * age
+      return [{**f, "distance_m": float(f["distance_m"]) - travelled} for f in features]
+    except (TypeError, ValueError, KeyError, AttributeError):
       return []
 
   def _get_osm_stop_target(self) -> dict | None:
@@ -252,7 +257,8 @@ class LongitudinalPlannerSP:
       if payload.get("target_kind") not in ("stop_line", "traffic_signals"):
         return None
 
-      distance = float(payload.get("distance_m"))
+      distance = float(payload.get("distance_m")) - self._stop_sample_speed * age
+      payload["distance_m"] = distance
       lateral = abs(float(payload.get("lateral_m", 0.0)))
       if (not np.isfinite(distance) or not np.isfinite(lateral)
           or not (0.0 < distance <= 250.0) or lateral > 12.0):
@@ -269,6 +275,7 @@ class LongitudinalPlannerSP:
       self.red_light_assist_active = False
       return a_e2e
 
+    self._stop_sample_speed = max(0.0, v_ego) if np.isfinite(v_ego) else 0.0
     map_features = self._get_osm_stop_features()
     map_stop_target = self._get_osm_stop_target()
 

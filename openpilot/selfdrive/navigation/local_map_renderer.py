@@ -849,6 +849,7 @@ class LocalMapRenderer:
               ],
               "tags": tags,
               "coordinates": coordinates.tolist(),
+              "bbox": (*coordinates.min(axis=0).tolist(), *coordinates.max(axis=0).tolist()),
             })
 
           # Only rasterize actual drivable roads.
