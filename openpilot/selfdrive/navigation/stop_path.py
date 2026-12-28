@@ -163,6 +163,21 @@ def _route_movement(route_context, path, feature_station, distance_m):
   return ("right" if turn > 0.0 else "left"), float(turn)
 
 
+def _road_node_index(node_ids, feature_id):
+  """Find the vertex for an OSM node ID.
+
+  Each vertex may contain multiple IDs when distinct OSM nodes share the same
+  rounded coordinate in the offline tile. Older indexes stored a single ID.
+  """
+  for index, value in enumerate(node_ids or ()):
+    if isinstance(value, (list, tuple, set)):
+      if feature_id in value:
+        return index
+    elif value == feature_id:
+      return index
+  return None
+
+
 def _feature_direction_matches(feature, road, travel_bearing):
   """Check OSM direction tags against the selected, travel-oriented road way."""
   tags = feature.get("tags") or {}
@@ -171,11 +186,11 @@ def _feature_direction_matches(feature, road, travel_bearing):
     direction = tags.get("direction")
   if direction is None:
     # A node actually belonging to the chosen way is already topologically associated.
-    return feature.get("id") in road.get("node_ids", ())
+    return _road_node_index(road.get("node_ids", ()), feature.get("id")) is not None
 
   value = str(direction).strip().lower()
   node_ids = road.get("node_ids", ())
-  is_way_member = feature.get("id") in node_ids
+  is_way_member = _road_node_index(node_ids, feature.get("id")) is not None
   if value in ("both",):
     return is_way_member
   if value in ("forward", "backward"):
@@ -216,16 +231,16 @@ def _project_point(path, point):
   return station, float(lateral[segment]), segment, float(fractions[segment])
 
 
-def _select_road_path(roads, origin, bearing):
-  """Choose the nearby OSM road way whose local tangent best matches vehicle heading.
+def _select_road_paths(roads, origin, bearing):
+  """Return nearby road approaches within the vehicle's heading corridor.
 
-  The selected way is oriented in the direction of travel. Returning None means there is
-  no sufficiently close, direction-consistent road to associate controls safely.
+  Keep every plausible approach instead of choosing one globally. At intersections,
+  the closest road segment is not necessarily the way containing the signal node.
   """
   angle = math.radians(float(bearing))
   heading = np.asarray((math.sin(angle), math.cos(angle)), dtype=np.float64)
   min_alignment = math.cos(math.radians(ROAD_MATCH_MAX_HEADING_ERROR_DEG))
-  best = None
+  matches = []
 
   # Same for every road, so compute once.
   lat_pad = ROAD_MATCH_MAX_LATERAL_M / (math.pi / 180.0 * EARTH_RADIUS_M)
@@ -287,25 +302,26 @@ def _select_road_path(roads, origin, bearing):
         continue
       heading_penalty = (1.0 - abs(direction_alignment)) * 8.0
       score = lateral + heading_penalty
-      if best is None or score < best["score"]:
-        oriented = path.copy()
-        node_ids = list(road.get("node_ids", ()))
-        if direction_alignment < 0.0:
-          oriented = oriented[::-1].copy()
-          node_ids.reverse()
-        projection = _project_point(oriented, np.zeros(2, dtype=np.float64))
-        if projection is None:
-          continue
-        best = {
-          "score": score,
-          "path": oriented,
-          "node_ids": node_ids,
-          "way_id": road.get("id"),
-          "tags": road.get("tags") or {},
-          "reversed": direction_alignment < 0.0,
-          "ego_station": projection[0],
-        }
-  return best
+      oriented = path.copy()
+      node_ids = list(road.get("node_ids", ()))
+      if direction_alignment < 0.0:
+        oriented = oriented[::-1].copy()
+        node_ids.reverse()
+      projection = _project_point(oriented, np.zeros(2, dtype=np.float64))
+      if projection is None:
+        continue
+      matches.append({
+        "score": score,
+        "path": oriented,
+        "node_ids": node_ids,
+        "way_id": road.get("id"),
+        "tags": road.get("tags") or {},
+        "reversed": direction_alignment < 0.0,
+        "ego_station": projection[0],
+      })
+  # Bound work at complex junctions while retaining the best plausible approaches.
+  matches.sort(key=lambda item: item["score"])
+  return matches[:16]
 
 
 def _segment_intersection_fraction(a, b, c, d):
@@ -340,10 +356,10 @@ def _feature_station(feature, path, road, origin, travel_bearing):
   # A signal node on the selected way is the strongest available OSM association.
   feature_id = feature.get("id")
   node_ids = road.get("node_ids", ())
-  if kind != "stop_line" and feature_id in node_ids:
+  if kind != "stop_line" and _road_node_index(node_ids, feature_id) is not None:
     if not _feature_direction_matches(feature, road, travel_bearing):
       return None
-    node_index = node_ids.index(feature_id)
+    node_index = _road_node_index(node_ids, feature_id)
     if node_index < len(path):
       station = float(np.sum(np.linalg.norm(np.diff(path[:node_index + 1], axis=0), axis=1)))
       return station, 0.0
@@ -393,37 +409,46 @@ def project_stop_features_on_roads(roads, features, longitude, latitude, bearing
   origin = (float(longitude), float(latitude))
   route_context = _route_context(route, origin, bearing)
   approach_bearing = route_context["bearing"] if route_context is not None else float(bearing)
-  road = _select_road_path(roads, origin, approach_bearing)
-  if road is None:
+  roads = _select_road_paths(roads, origin, approach_bearing)
+  if not roads:
     return None
 
-  path = road["path"]
-  ego_station = road["ego_station"]
-  matches = []
-  for feature in features:
-    kind = feature.get("kind")
-    if kind not in ("stop_line", "traffic_signals", "stop", "give_way", "crossing", "level_crossing"):
-      continue
-    station = _feature_station(feature, path, road, origin, approach_bearing)
-    if station is None:
-      continue
-    feature_station, lateral = station
-    distance = feature_station - ego_station
-    if not (-25.0 <= distance <= max_distance_m):
-      continue
+  # Evaluate controls against every plausible road aligned with the current
+  # heading. This avoids losing a signal because a parallel/nearby way won a
+  # single-road score by a fraction of a metre.
+  best_by_feature = {}
+  for road in roads:
+    path = road["path"]
+    ego_station = road["ego_station"]
+    for feature in features:
+      kind = feature.get("kind")
+      if kind not in ("stop_line", "traffic_signals", "stop", "give_way", "crossing", "level_crossing"):
+        continue
+      station = _feature_station(feature, path, road, origin, approach_bearing)
+      if station is None:
+        continue
+      feature_station, lateral = station
+      distance = feature_station - ego_station
+      if not (-25.0 <= distance <= max_distance_m):
+        continue
 
-    movement, turn_degrees = _route_movement(
-      route_context, path, feature_station, distance,
-    )
-    item = {key: value for key, value in feature.items() if key not in ("coordinates", "tags")}
-    item["distance_m"] = float(distance)
-    item["lateral_m"] = float(lateral)
-    item["approach_way_id"] = road.get("way_id")
-    if movement is not None:
-      item["route_movement"] = movement
-      item["route_turn_degrees"] = turn_degrees
-    matches.append(item)
+      movement, turn_degrees = _route_movement(
+        route_context, path, feature_station, distance,
+      )
+      item = {key: value for key, value in feature.items() if key not in ("coordinates", "tags")}
+      item["distance_m"] = float(distance)
+      item["lateral_m"] = float(lateral)
+      item["approach_way_id"] = road.get("way_id")
+      if movement is not None:
+        item["route_movement"] = movement
+        item["route_turn_degrees"] = turn_degrees
+      key = (kind, feature.get("id"))
+      previous = best_by_feature.get(key)
+      score = float(lateral) + max(0.0, float(road["score"])) * 0.1
+      if previous is None or score < previous[0]:
+        best_by_feature[key] = (score, item)
 
+  matches = [entry[1] for entry in best_by_feature.values()]
   return sorted(matches, key=lambda item: item["distance_m"])[:32]
 
 
