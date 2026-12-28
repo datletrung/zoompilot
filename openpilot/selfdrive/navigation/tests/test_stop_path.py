@@ -536,3 +536,36 @@ def test_unplaced_signal_without_topological_intersection_is_not_associated():
   )
 
   assert matches == []
+
+
+
+def test_direction_tag_does_not_reassign_signal_attached_to_cross_street():
+  roads = [
+    {
+      "id": 100,
+      "node_ids": [1, 2],
+      "coordinates": [(-0.001, 0.0), (0.001, 0.0)],
+      "tags": {"highway": "primary"},
+    },
+    {
+      "id": 200,
+      "node_ids": [3, 5, 4],
+      "coordinates": [(0.0, -0.001), (0.0, 0.0), (0.0, 0.001)],
+      "tags": {"highway": "secondary"},
+    },
+  ]
+  cross_street_signal = {
+    "kind": "traffic_signals",
+    "id": 5,
+    "longitude": 0.00002,
+    "latitude": 0.00002,
+    "coordinates": [(0.00002, 0.00002)],
+    "tags": {"highway": "traffic_signals", "direction": "W"},
+  }
+
+  matches = project_stop_features_on_roads(
+    roads, [cross_street_signal],
+    longitude=-0.0005, latitude=0.0, bearing=90.0,
+  )
+
+  assert matches == []

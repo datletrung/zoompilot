@@ -1022,7 +1022,9 @@ class LocalMapRenderer:
         continue
       forward = float(east * sin_b + north * cos_b)
       lateral = float(east * cos_b - north * sin_b)
-      if forward < -10.0 or forward > max_distance_m or abs(lateral) > 120.0:
+      heading_error = abs(math.degrees(math.atan2(lateral, max(forward, 1e-3))))
+      if (forward < -10.0 or forward > max_distance_m or abs(lateral) > 120.0
+          or heading_error > 55.0):
         continue
 
       marker = {

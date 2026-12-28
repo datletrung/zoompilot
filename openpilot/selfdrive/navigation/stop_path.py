@@ -512,11 +512,15 @@ def _feature_station(feature, path, road, origin, travel_bearing):
     if direction is None:
       direction = tags.get("direction")
 
+    feature_way_ids = set(feature.get("way_ids") or ())
+    approach_way_id = road.get("way_id")
+    # If OSM explicitly places this signal on a way, do not transfer it to a
+    # different approach solely because its compass direction happens to align.
+    if feature_way_ids and approach_way_id not in feature_way_ids:
+      return None
+
     if direction is None:
-      # A signal explicitly attached to another way belongs to that way,
-      # not to this approach. Only genuinely unplaced nodes are inferred
-      # through the connected intersection topology.
-      feature_way_ids = set(feature.get("way_ids") or ())
+      # Only genuinely unplaced nodes are inferred through intersection topology.
       if feature_way_ids:
         return None
       point = np.mean(points, axis=0) if len(points) > 1 else points[0]
