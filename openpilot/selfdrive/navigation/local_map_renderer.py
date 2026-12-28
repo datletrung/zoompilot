@@ -4,7 +4,7 @@ import math
 import os
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict, deque
 from functools import lru_cache
 from pathlib import Path
 
