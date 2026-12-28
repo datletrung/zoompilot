@@ -109,3 +109,12 @@ def test_stop_feature_distance_compensation_keeps_negative_passed_distance():
   features = [{"kind": "stop_line", "distance_m": 1.0}]
   advanced = _advance_stop_feature_distances(features, 15.0, 0.2)
   assert advanced[0]["distance_m"] == -2.0
+
+
+def test_mapsd_rejects_gps_fixes_older_than_the_renderer_prediction_horizon():
+  mapsd = MapsD.__new__(MapsD)
+  sm = FakeSubMaster()
+  sm.messages["gpsLocation"].unixTimestampMillis = int((time.time() - 2.1) * 1000)
+
+  with patch("openpilot.selfdrive.navigation.mapsd.latest_gps_source", return_value="gpsLocation"):
+    assert mapsd._get_gps(sm) is None

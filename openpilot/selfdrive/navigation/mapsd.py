@@ -22,7 +22,7 @@ from openpilot.selfdrive.navigation.route import RouteTracker
 
 RETRY_SECONDS = 10
 STOP_FEATURE_QUERY_INTERVAL_SECONDS = 0.05
-STOP_FEATURE_MAX_GPS_AGE_SECONDS = 2.5
+STOP_FEATURE_MAX_GPS_AGE_SECONDS = 2.0  # Match LocalMapRenderer.MAX_GPS_PREDICTION_SECONDS
 
 class MapRenderWorker:
   """Render map frames asynchronously, isolated from stop-feature processing."""
