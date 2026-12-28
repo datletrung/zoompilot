@@ -2,7 +2,7 @@
 On-road display for the next mapped traffic-control target.
 
 MapsD publishes this target from GPS independently of route/navigation state.
-The HUD only shows it while Map Stop Assist is actively adding braking.
+The HUD shows every fresh mapped target; green text indicates active Map Stop braking.
 """
 import json
 import math
@@ -83,9 +83,16 @@ def is_vehicle_moving(v_ego):
   return math.isfinite(speed) and speed > STOP_SPEED_THRESHOLD
 
 
-def should_display_stop_target(target, v_ego, assist_active):
-  """Require a valid target, a moving vehicle, and actual Map Stop Assist braking."""
-  return target is not None and bool(assist_active) and is_vehicle_moving(v_ego)
+def should_display_stop_target(target, v_ego, assist_active=None):
+  """Show a valid mapped target whenever the vehicle is moving, regardless of assist."""
+  return target is not None and is_vehicle_moving(v_ego)
+
+
+def stop_target_text_color(state, assist_active):
+  """Return the text-color state for the target's current assist status."""
+  if state == "at_line":
+    return "amber"
+  return "green" if assist_active else "white"
 
 
 def format_stop_distance(meters, is_metric):
@@ -106,11 +113,13 @@ class MapStopDistanceRenderer(Widget):
     super().__init__()
     self._mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
     self._target = None
+    self._assist_active = False
     self._font_bold = gui_app.font(FontWeight.BOLD)
 
   def update(self):
     if not ui_state.received_since_started("carState"):
       self._target = None
+      self._assist_active = False
       return
 
     assist_active = (
@@ -118,9 +127,10 @@ class MapStopDistanceRenderer(Widget):
       and ui_state.sm["longitudinalPlanSP"].redLightAssistActive
     )
 
+    self._assist_active = bool(assist_active)
     target = parse_stop_target(self._mem_params.get("OsmStopLineDistance"))
     self._target = target if should_display_stop_target(
-      target, ui_state.sm["carState"].vEgo, assist_active,
+      target, ui_state.sm["carState"].vEgo,
     ) else None
 
   def _render(self, rect: rl.Rectangle):
@@ -136,9 +146,15 @@ class MapStopDistanceRenderer(Widget):
 
     if target["state"] == "at_line":
       distance_text = "AT LINE"
-      distance_color = rl.Color(255, 198, 92, 255)
     else:
       distance_text = format_stop_distance(target["distance_m"], ui_state.is_metric)
+
+    color_state = stop_target_text_color(target["state"], self._assist_active)
+    if color_state == "green":
+      distance_color = rl.Color(0x80, 0xd8, 0xa6, 0xff)
+    elif color_state == "amber":
+      distance_color = rl.Color(255, 198, 92, 255)
+    else:
       distance_color = rl.WHITE
 
     text_size = int(36 * scale)

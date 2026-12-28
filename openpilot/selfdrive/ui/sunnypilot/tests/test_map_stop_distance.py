@@ -9,6 +9,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.map_stop_distance import (
   is_vehicle_moving,
   parse_stop_target,
   should_display_stop_target,
+  stop_target_text_color,
 )
 
 
@@ -90,11 +91,11 @@ class TestVehicleMoving:
 
 
 class TestDisplayGate:
-  def test_target_is_hidden_when_assist_is_not_actively_braking(self):
+  def test_target_is_shown_before_assist_starts(self):
     target = parse_stop_target(target_payload(), now=100.0)
-    assert not should_display_stop_target(target, 15.0, False)
+    assert should_display_stop_target(target, 15.0, False)
 
-  def test_target_is_shown_when_assist_is_braking_and_vehicle_is_moving(self):
+  def test_target_remains_shown_when_assist_is_braking(self):
     target = parse_stop_target(target_payload(), now=100.0)
     assert should_display_stop_target(target, 15.0, True)
 
@@ -114,3 +115,14 @@ class TestFormatStopDistance:
   def test_imperial_distance(self):
     assert format_stop_distance(100.0, False) == "350 ft"
     assert format_stop_distance(2000.0, False) == "1.2 mi"
+
+
+class TestStopTargetTextColor:
+  def test_white_before_assist_starts(self):
+    assert stop_target_text_color("approaching", False) == "white"
+
+  def test_green_when_assist_is_active(self):
+    assert stop_target_text_color("approaching", True) == "green"
+
+  def test_at_line_remains_amber(self):
+    assert stop_target_text_color("at_line", True) == "amber"
