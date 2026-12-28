@@ -16,6 +16,7 @@ from pathlib import Path
 import capnp
 
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.stop_path import annotate_road_topology, project_stop_features_on_roads
 
@@ -24,7 +25,6 @@ CELL = 0.005          # degrees, about 550 m north-south
 KEEP_RADIUS = 2       # roads are kept this many cells around a signal / stop line
 NON_DRIVABLE = {"footway", "path", "cycleway", "steps", "pedestrian", "bridleway",
                 "construction", "proposed", "platform"}
-BUILD_PERIOD_SECONDS = 60
 
 
 def default_map_root():
@@ -153,13 +153,21 @@ def build_tile(schema, source, database):
   os.replace(temporary, database)
 
 
-def build_all(map_root):
-  """Build missing or stale indexes. Each tile is replaced atomically, so this can be interrupted."""
+def build_all(map_root, should_continue=None):
+  """Build every missing or stale tile index once, optionally aborting between tiles."""
   if not map_root.is_dir():
     return 0
+  if should_continue is None:
+    should_continue = lambda: True
+
   schema = capnp.load(str(Path(__file__).with_name("local_map.capnp")))
   built = 0
+  completed = True
   for source in sorted(map_root.glob("*/*/*")):
+    if not should_continue():
+      completed = False
+      cloudlog.warning("stop_index: offroad build interrupted; remaining tiles deferred")
+      break
     database = index_root(map_root) / source.relative_to(map_root).with_name(source.name + ".db")
     try:
       if len(source.name.split("_")) != 4 or _is_current(database, _stamp(source)):
@@ -169,10 +177,12 @@ def build_all(map_root):
     except Exception:
       cloudlog.exception("stop_index.build_failed")
 
-  # Drop indexes for deleted maps.
-  for database in index_root(map_root).glob("*/*/*.db"):
-    if not (map_root / database.relative_to(index_root(map_root)).with_name(database.name[:-3])).is_file():
-      database.unlink(missing_ok=True)
+  # Only prune orphaned indexes after a complete pass. Never clean up after an
+  # onroad transition, when this build may have been interrupted.
+  if completed and should_continue():
+    for database in index_root(map_root).glob("*/*/*.db"):
+      if not (map_root / database.relative_to(index_root(map_root)).with_name(database.name[:-3])).is_file():
+        database.unlink(missing_ok=True)
   return built
 
 
@@ -242,13 +252,30 @@ class StopIndex:
 
 
 def main():
+  """One-shot offroad index build; the manager starts/stops this process offroad."""
   os.nice(19)
-  while True:
-    started = time.monotonic()
-    built = build_all(default_map_root())
-    if built:
-      cloudlog.info(f"stop_index: built {built} tiles in {time.monotonic() - started:.1f}s")
-    time.sleep(BUILD_PERIOD_SECONDS)
+  params = Params()
+
+  def is_offroad():
+    return params.get_bool("IsOffroad")
+
+  if not is_offroad():
+    cloudlog.warning("stop_index: refusing to build while onroad")
+    return
+
+  started = time.monotonic()
+  map_root = default_map_root()
+  built = build_all(map_root, should_continue=is_offroad)
+  elapsed = time.monotonic() - started
+  if is_offroad():
+    cloudlog.info(
+      f"stop_index: finished one-shot build; built={built} "
+      f"elapsed={elapsed:.1f}s map_root={map_root}"
+    )
+  else:
+    cloudlog.warning(
+      f"stop_index: stopped on onroad transition; built={built} elapsed={elapsed:.1f}s"
+    )
 
 
 if __name__ == "__main__":
