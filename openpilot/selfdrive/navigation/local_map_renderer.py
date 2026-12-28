@@ -949,8 +949,13 @@ class LocalMapRenderer:
         self.cache.popitem(last=False)
       return tile
 
-  def _load_stop_query_data(self, longitude, latitude, max_distance_m):
-    """Load stop features and road topology from the index or tile cache."""
+  def _load_stop_query_data(self, longitude, latitude, max_distance_m,
+                            include_source_tiles=False):
+    """Load stop features and road topology from the index or tile cache.
+
+    Visual overlays can request source tiles even when their prebuilt index
+    is current, so an index-generation omission cannot hide an OSM marker.
+    """
     if self.stop_index is not None:
       tiles = [
         self._tile_path(south, west)
@@ -968,7 +973,11 @@ class LocalMapRenderer:
       # A missing/stale prebuilt index must never make the map look as if
       # OSM has no traffic lights. Decode only the affected source tiles; the
       # renderer's tile cache keeps this fallback from repeating the work.
-      for source in getattr(self.stop_index, "_missing_sources", ()):
+      source_tiles = (
+        tiles if include_source_tiles
+        else getattr(self.stop_index, "_missing_sources", ())
+      )
+      for source in source_tiles:
         try:
           south, west = (float(value) for value in source.name.split("_")[:2])
         except (TypeError, ValueError):
@@ -1026,7 +1035,12 @@ class LocalMapRenderer:
     """
     longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
     max_distance_m = max(0.0, float(max_distance_m))
-    roads, features = self._load_stop_query_data(longitude, latitude, max_distance_m)
+    # Draw from the original OSM tile data, not solely the prebuilt stop
+    # index. This guarantees map visibility even if a current index omitted
+    # a tagged node; braking eligibility still comes from road association.
+    roads, features = self._load_stop_query_data(
+      longitude, latitude, max_distance_m, include_source_tiles=True,
+    )
     matches = project_stop_features_on_roads(
       roads, features, longitude, latitude, bearing,
       max_distance_m=max_distance_m, route=route,
