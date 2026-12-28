@@ -39,6 +39,39 @@ def test_signal_is_measured_along_a_curved_road_not_vehicle_heading():
   assert matches[0]["lateral_m"] == pytest.approx(0.0)
 
 
+def test_signal_on_second_heading_aligned_road_is_not_lost_to_best_road():
+  # Both ways are within the 15 m approach corridor and point east. The
+  # nearer way does not contain the signal; the second way does.
+  roads = [
+    {
+      "id": 101,
+      "node_ids": [10, 11],
+      "coordinates": [(-0.001, 0.0), (0.002, 0.0)],
+      "tags": {"highway": "primary"},
+    },
+    {
+      "id": 102,
+      "node_ids": [20, [21, 99], 22],
+      "coordinates": [(-0.001, 0.00005), (0.0005, 0.00005), (0.002, 0.00005)],
+      "tags": {"highway": "secondary"},
+    },
+  ]
+  signal = {
+    "kind": "traffic_signals", "id": 99,
+    "longitude": 0.0005, "latitude": 0.00005,
+    "coordinates": [(0.0005, 0.00005)],
+  }
+
+  matches = project_stop_features_on_roads(
+    roads, [signal], longitude=-0.0005, latitude=0.0, bearing=90.0,
+  )
+
+  assert len(matches) == 1
+  assert matches[0]["id"] == 99
+  assert matches[0]["approach_way_id"] == 102
+  assert matches[0]["distance_m"] == pytest.approx(111.2, abs=2.0)
+
+
 def test_signal_on_a_parallel_frontage_road_is_not_matched_to_main_road():
   road = curved_road()
   frontage_signal = {
