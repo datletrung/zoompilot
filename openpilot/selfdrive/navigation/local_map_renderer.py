@@ -14,6 +14,7 @@ import numpy as np
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.navigation.renderer import SIZE
+from openpilot.selfdrive.navigation.stop_index import StopIndex
 from openpilot.selfdrive.navigation.stop_path import StopTargetTracker, project_stop_features_on_roads
 
 EARTH_CIRCUMFERENCE = 40075016.68557849
@@ -652,7 +653,7 @@ def _quantize_road_pixels(image):
 
 
 class LocalMapRenderer:
-  def __init__(self, map_root=None):
+  def __init__(self, map_root=None, use_stop_index=False):
     if map_root is None:
       map_root = os.environ.get("ZOOMPILOT_OFFLINE_MAP_DIR")
     if map_root is None:
@@ -661,6 +662,8 @@ class LocalMapRenderer:
     self.map_root = Path(map_root)
     schema_path = Path(__file__).with_name("local_map.capnp")
     self.schema = capnp.load(str(schema_path))
+
+    self.stop_index = StopIndex(self.map_root) if use_stop_index else None
 
     self.cache = OrderedDict()
     # Stop-feature lookups have a different access pattern from road raster
@@ -945,6 +948,10 @@ class LocalMapRenderer:
     """
     longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
     max_distance_m = max(0.0, float(max_distance_m))
+    if self.stop_index is not None:
+      tiles = [self._tile_path(south, west) for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)]
+      return self.stop_index.query(tiles, longitude, latitude, bearing, max_distance_m=max_distance_m, route=route)
+
     stop_features = []
     road_features = []
 

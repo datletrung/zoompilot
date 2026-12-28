@@ -270,7 +270,7 @@ class StopFeatureWorker:
       try:
         if self._renderer is None:
           from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
-          self._renderer = LocalMapRenderer()
+          self._renderer = LocalMapRenderer(use_stop_index=True)
           cloudlog.info(f"mapsd: stop-data map directory: {self._renderer.map_root}")
 
         # Start with GPS-age compensation only. The measured query/processing
