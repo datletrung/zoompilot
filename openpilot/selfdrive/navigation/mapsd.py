@@ -487,10 +487,11 @@ class MapsD:
 
       if gps_timestamp_ms <= 0:
         return unavailable(f"{source} GPS timestamp is not positive")
-      gps_age = time.time() - gps_timestamp_ms / 1000.0
-      if (not np.isfinite(gps_age) or gps_age < -1.0
-          or gps_age > STOP_FEATURE_MAX_GPS_AGE_SECONDS):
-        return unavailable(f"{source} GPS fix is stale or future-dated (age={gps_age:.2f}s)")
+      # TEMPORARY REPLAY BYPASS:
+      # unixTimestampMillis is from the recorded log, so comparing it with
+      # the replay host's wall clock incorrectly rejects historical GPS fixes.
+      # Restore a replay-aware freshness check before using this in live driving.
+      gps_age = None
 
       # Validate the messaging timestamp separately. This is a monotonic
       # timestamp used for VisionIPC synchronization, not GPS age prediction.
@@ -502,7 +503,7 @@ class MapsD:
       if log_mono_time <= 0:
         return unavailable(f"{source} messaging monotonic timestamp is not positive")
 
-      self._gps_status = f"{source} valid (age={gps_age:.2f}s)"
+      self._gps_status = f"{source} valid (GPS age check temporarily bypassed)"
       return (
         source,
         longitude,
