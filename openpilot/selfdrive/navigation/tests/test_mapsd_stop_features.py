@@ -75,24 +75,61 @@ class FakeSubMaster:
     return self.messages[key]
 
 
-def test_stop_features_are_published_with_gps_even_without_a_navigation_route():
+class FakeStopWorker:
+  def __init__(self, _params):
+    self.snapshot = None
+
+  def submit(self, snapshot):
+    self.snapshot = snapshot
+
+  def clear(self):
+    pass
+
+  def close(self):
+    pass
+
+
+class FakeMapRenderWorker:
+  def __init__(self, blank_image):
+    self.blank_image = blank_image
+    self.snapshot = None
+
+  def submit(self, snapshot):
+    self.snapshot = snapshot
+
+  def clear(self):
+    pass
+
+  def get_frame(self):
+    return self.blank_image, 0
+
+  def close(self):
+    pass
+
+
+def test_mapsd_queues_stop_matching_without_blocking_the_main_loop():
   mapsd = MapsD()
-  mapsd.stop_renderer = FakeRenderer()
+  # Close idle background workers and replace them with deterministic spies.
+  mapsd.stop_worker.close()
+  mapsd.renderer_worker.close()
   mapsd.mem_params = FakeMemoryParams()
+  mapsd.stop_worker = FakeStopWorker(mapsd.mem_params)
+  mapsd.renderer_worker = FakeMapRenderWorker(mapsd.blank_image)
   sm = FakeSubMaster()
 
-  # No navRoute update is delivered, so the route passed to stop matching is empty.
   with patch("openpilot.selfdrive.navigation.mapsd.latest_gps_source", return_value="gpsLocation"):
-    image, valid = mapsd.update(sm)
+    image, timestamp = mapsd.update(sm)
 
-  assert valid == 0
+  assert timestamp == 0
   assert image.shape == mapsd.blank_image.shape
-  assert not valid
-  assert mapsd.stop_renderer is not None
-  assert mapsd.mem_params.values["OsmStopFeatures"]["features"] == mapsd.stop_renderer.stop_features
-  assert mapsd.mem_params.values["OsmStopLineDistance"] == mapsd.stop_renderer.selected
-  assert mapsd.stop_renderer.received_route is not None
-  assert len(mapsd.stop_renderer.received_route) == 0
+  assert mapsd.stop_worker.snapshot is not None
+  assert mapsd.stop_worker.snapshot["longitude"] == -63.13
+  assert mapsd.stop_worker.snapshot["latitude"] == 46.24
+  assert len(mapsd.stop_worker.snapshot["route"]) == 0
+  assert mapsd.renderer_worker.snapshot is not None
+  assert mapsd.renderer_worker.snapshot["gps_timestamp_ms"] == sm["gpsLocation"].unixTimestampMillis
+  # Stop Params are not written synchronously by MapsD.update().
+  assert mapsd.mem_params.values == {}
   mapsd.close()
 
 

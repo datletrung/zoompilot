@@ -20,7 +20,7 @@ from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.route import RouteTracker
 
 RETRY_SECONDS = 10
-STOP_FEATURE_QUERY_INTERVAL_SECONDS = 0.10
+STOP_FEATURE_QUERY_INTERVAL_SECONDS = 0.05
 STOP_FEATURE_MAX_GPS_AGE_SECONDS = 2.5
 
 class MapRenderWorker:
@@ -34,6 +34,7 @@ class MapRenderWorker:
     self._image = blank_image
     self._timestamp = 0
     self._epoch = 0
+    self._gps_active = False
     self._renderer = None
     self._tracker = None
     self._prefetched_revision = -1
@@ -46,11 +47,15 @@ class MapRenderWorker:
     # Replace pending work with the newest state; never accumulate old frames.
     with self._condition:
       if not self._closed:
+        self._gps_active = True
         self._pending = (self._epoch, snapshot)
         self._condition.notify()
 
   def clear(self):
     with self._condition:
+      if not self._gps_active:
+        return
+      self._gps_active = False
       self._epoch += 1
       self._pending = None
       self._image = self.blank_image
@@ -187,6 +192,7 @@ class StopFeatureWorker:
     self._condition = threading.Condition()
     self._pending = None
     self._epoch = 0
+    self._gps_active = False
     self._closed = False
     self._renderer = None
     self._retry_at = 0.0
@@ -199,6 +205,7 @@ class StopFeatureWorker:
     # Latest-only queue: slow processing never creates a backlog of old GPS poses.
     with self._condition:
       if not self._closed:
+        self._gps_active = True
         self._pending = (self._epoch, snapshot)
         self._condition.notify()
 
@@ -206,6 +213,9 @@ class StopFeatureWorker:
     # Invalidate in-flight results before clearing Params, so an older GPS
     # snapshot cannot republish a stop target after GPS becomes unavailable.
     with self._condition:
+      if not self._gps_active:
+        return
+      self._gps_active = False
       self._epoch += 1
       self._pending = None
       self._condition.notify_all()

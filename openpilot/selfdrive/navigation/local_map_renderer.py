@@ -1823,14 +1823,16 @@ class LocalMapRenderer:
         "check=%.1fms route+ego=%.1fms | "
         "tiles=%d ways=%d rebuilding=%d speed=%.1fm/s pitch=%.1fdeg zoom=%.2f "
         "gps_age=%.2fs gps_age_med=%.2fs gps_predict=%.2fs/%.1fm "
-        "timestamp_valid=%s clamped=%s footprint=F%.0f/S%.0f/R%.0fm",
+        "display_lead=%.2fs timestamp_valid=%s clamped=%s "
+        "footprint=F%.0f/S%.0f/R%.0fm",
         stats["total_ms"], avg_ms, p95_ms, max_ms, FRAME_BUDGET_MS,
         over_budget, len(totals), stats["layer_update_ms"],
         stats["warp_ms"], stats["check_ms"], stats["route_draw_ms"],
         stats["tile_count"], stats["road_count"], stats["layers_rebuilding"],
         stats["speed_mps"], stats["pitch_degrees"], stats["zoom"], stats["gps_age_seconds"],
         gps_age_median, stats["gps_prediction_seconds"],
-        stats["gps_prediction_distance_m"], stats["gps_timestamp_valid"],
+        stats["gps_prediction_distance_m"], stats["position_prediction_lead_seconds"],
+        stats["gps_timestamp_valid"],
         stats["gps_prediction_clamped"], stats["view_forward_m"],
         stats["view_side_m"], stats["view_rear_m"],
       )

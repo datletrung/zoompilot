@@ -5,7 +5,6 @@ import pytest
 
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
-  J_OUT,
   MAP_STOP_LATERAL_TOLERANCE,
   MAP_STOP_LINE_BUFFER,
   MAP_TRAFFIC_SIGNAL_BUFFER,
