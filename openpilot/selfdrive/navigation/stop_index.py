@@ -65,7 +65,11 @@ def _is_current(database, stamp):
 def _decode(schema, source):
   """Same road and feature filters as LocalMapRenderer._load_tile, without drawing work."""
   offline = schema.Offline.from_bytes_packed(source.read_bytes(), traversal_limit_in_words=2**62)
-  node_ids = {(round(n.longitude, 7), round(n.latitude, 7)): int(n.id) for n in offline.nodes}
+  # Keep every node ID at a rounded coordinate. OSM can contain distinct
+  # nodes at the same location; collapsing this to one ID loses way membership.
+  node_ids = defaultdict(list)
+  for node in offline.nodes:
+    node_ids[(round(node.longitude, 7), round(node.latitude, 7))].append(int(node.id))
   roads, features = [], []
 
   for way in offline.ways:
@@ -89,7 +93,7 @@ def _decode(schema, source):
                        "longitude": sum(longitudes) / len(longitudes), "latitude": sum(latitudes) / len(latitudes)})
     if drivable:
       roads.append({"seq": len(roads), "id": int(way.id), "highway": highway, "tags": tags,
-                    "node_ids": [node_ids.get((round(x, 7), round(y, 7))) for x, y in coordinates],
+                    "node_ids": [node_ids.get((round(x, 7), round(y, 7)), []) for x, y in coordinates],
                     "coordinates": coordinates,
                     "bbox": (min(longitudes), min(latitudes), max(longitudes), max(latitudes))})
 
