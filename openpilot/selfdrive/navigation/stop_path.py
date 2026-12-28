@@ -240,7 +240,7 @@ def _select_road_paths(roads, origin, bearing):
   angle = math.radians(float(bearing))
   heading = np.asarray((math.sin(angle), math.cos(angle)), dtype=np.float64)
   min_alignment = math.cos(math.radians(ROAD_MATCH_MAX_HEADING_ERROR_DEG))
-  matches = []
+  matches_by_way = {}
 
   # Same for every road, so compute once.
   lat_pad = ROAD_MATCH_MAX_LATERAL_M / (math.pi / 180.0 * EARTH_RADIUS_M)
@@ -310,7 +310,7 @@ def _select_road_paths(roads, origin, bearing):
       projection = _project_point(oriented, np.zeros(2, dtype=np.float64))
       if projection is None:
         continue
-      matches.append({
+      candidate = {
         "score": score,
         "path": oriented,
         "node_ids": node_ids,
@@ -318,9 +318,14 @@ def _select_road_paths(roads, origin, bearing):
         "tags": road.get("tags") or {},
         "reversed": direction_alignment < 0.0,
         "ego_station": projection[0],
-      })
-  # Bound work at complex junctions while retaining the best plausible approaches.
-  matches.sort(key=lambda item: item["score"])
+      }
+      way_key = road.get("id")
+      previous = matches_by_way.get(way_key)
+      if previous is None or score < previous["score"]:
+        matches_by_way[way_key] = candidate
+
+  # Bound work at complex junctions while retaining distinct plausible approaches.
+  matches = sorted(matches_by_way.values(), key=lambda item: item["score"])
   return matches[:16]
 
 
