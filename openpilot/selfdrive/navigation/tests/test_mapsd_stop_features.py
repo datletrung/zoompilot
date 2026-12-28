@@ -17,45 +17,6 @@ class FakeMemoryParams:
     self.values.pop(key, None)
 
 
-class FakeRenderer:
-  map_root = "/offline/osm"
-
-  def __init__(self):
-    self.stop_features = [{"kind": "traffic_signals", "id": 7, "distance_m": 120.0, "lateral_m": 0.0}]
-    self.received_route = None
-    self.selected = {
-      "valid": True,
-      "state": "approaching",
-      "target_kind": "traffic_signals",
-      "target_id": 7,
-      "distance_m": 120.0,
-      "lateral_m": 0.0,
-      "timestamp": 123.0,
-    }
-
-  def update_vehicle_position(self, longitude, latitude, bearing, speed_mps, gps_timestamp_ms):
-    return {
-      "longitude": longitude,
-      "latitude": latitude,
-      "bearing": bearing,
-      "speed_mps": speed_mps,
-      "pitch_degrees": 60.0,
-      "zoom": 1.0,
-    }
-
-  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
-                                 route=None):
-    self.received_route = route
-    return self.stop_features
-
-  def get_stop_line_distance(self, longitude, latitude, bearing, max_distance_m=250.0, stop_features=None):
-    assert stop_features == self.stop_features
-    return self.selected
-
-  def close(self):
-    pass
-
-
 class FakeSubMaster:
   updated = {"navRoute": False}
   logMonoTime = {"gpsLocation": 1}

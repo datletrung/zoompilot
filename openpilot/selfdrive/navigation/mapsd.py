@@ -3,8 +3,9 @@
 
 import json
 import platform
-import time
 import threading
+import time
+
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -481,7 +482,7 @@ class MapsD:
       return None
 
   def update(self, sm) -> tuple[np.ndarray, int]:
-    """Calculate stop controls on the main loop and queue rendering separately."""
+    """Queue stop-feature matching and map rendering without blocking on either."""
 
     self._update_route(sm)
     gps_data = self._get_gps(sm)
