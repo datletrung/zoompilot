@@ -956,7 +956,37 @@ class LocalMapRenderer:
         self._tile_path(south, west)
         for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)
       ]
-      return self.stop_index._load(tiles, longitude, latitude, max_distance_m)
+      indexed_roads, indexed_features = self.stop_index._load(
+        tiles, longitude, latitude, max_distance_m,
+      )
+      road_by_id = {road.get("id"): road for road in indexed_roads}
+      feature_by_key = {
+        (feature.get("kind"), feature.get("id")): feature
+        for feature in indexed_features
+      }
+
+      # A missing/stale prebuilt index must never make the map look as if
+      # OSM has no traffic lights. Decode only the affected source tiles; the
+      # renderer's tile cache keeps this fallback from repeating the work.
+      for source in getattr(self.stop_index, "_missing_sources", ()):
+        try:
+          south, west = (float(value) for value in source.name.split("_")[:2])
+        except (TypeError, ValueError):
+          continue
+        self._load_tile(south, west)
+        key = (round(south, 6), round(west, 6))
+        with self._tile_lock:
+          source_roads = tuple(self._road_feature_cache.get(key, ()))
+          source_features = tuple(self._stop_feature_cache.get(key, ()))
+        for road in source_roads:
+          road_by_id.setdefault(road.get("id"), road)
+        for feature in source_features:
+          feature_by_key.setdefault((feature.get("kind"), feature.get("id")), feature)
+
+      roads = list(road_by_id.values())
+      features = list(feature_by_key.values())
+      annotate_road_topology(roads, features)
+      return roads, features
 
     stop_features = []
     road_features = []

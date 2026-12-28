@@ -182,6 +182,7 @@ class StopIndex:
     self._key = None
     self._data = ([], [])
     self._warned = set()
+    self._missing_sources = ()
 
   def _load(self, tiles, longitude, latitude, half_m):
     half_lat = (half_m + 200.0) / 111320.0
@@ -190,6 +191,7 @@ class StopIndex:
     i1, j1 = _cell(longitude + half_lon, latitude + half_lat)
 
     available = []
+    missing_sources = []
     for source in tiles:
       if not source.is_file():
         continue
@@ -197,10 +199,13 @@ class StopIndex:
       stamp = _stamp(source)
       if _is_current(database, stamp):
         available.append((database, stamp))
-      elif source not in self._warned:
-        self._warned.add(source)
-        cloudlog.warning(f"stop_index: no current index for {source.name}, waiting for offroad build")
+      else:
+        missing_sources.append(source)
+        if source not in self._warned:
+          self._warned.add(source)
+          cloudlog.warning(f"stop_index: no current index for {source.name}, using source tile fallback")
 
+    self._missing_sources = tuple(missing_sources)
     key = (tuple(available), i0, j0, i1, j1)
     if key == self._key:
       return self._data

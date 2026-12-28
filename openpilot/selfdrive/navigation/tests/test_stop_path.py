@@ -569,3 +569,20 @@ def test_direction_tag_does_not_reassign_signal_attached_to_cross_street():
   )
 
   assert matches == []
+
+
+
+def test_stop_index_tracks_existing_tiles_with_stale_or_missing_indexes(tmp_path):
+  from openpilot.selfdrive.navigation.stop_index import StopIndex
+
+  map_root = tmp_path / "offline"
+  tile = map_root / "46" / "-64" / "46.250000_-63.250000_46.500000_-63.000000"
+  tile.parent.mkdir(parents=True)
+  tile.write_bytes(b"source tile")
+  index = StopIndex(map_root)
+
+  roads, features = index._load([tile], -63.114928, 46.267951, 250.0)
+
+  assert roads == []
+  assert features == []
+  assert index._missing_sources == (tile,)
