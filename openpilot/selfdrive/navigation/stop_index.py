@@ -15,6 +15,7 @@ from pathlib import Path
 
 import capnp
 
+from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
@@ -153,36 +154,70 @@ def build_tile(schema, source, database):
   os.replace(temporary, database)
 
 
-def build_all(map_root, should_continue=None):
+def build_all(map_root, should_continue=None, progress=False):
   """Build every missing or stale tile index once, optionally aborting between tiles."""
   if not map_root.is_dir():
+    if progress:
+      print(f"stop_index: map directory does not exist: {map_root}", flush=True)
     return 0
   if should_continue is None:
     should_continue = lambda: True
 
+  sources = [p for p in sorted(map_root.glob("*/*/*")) if len(p.name.split("_")) == 4]
+  total = len(sources)
   schema = capnp.load(str(Path(__file__).with_name("local_map.capnp")))
-  built = 0
+  built = skipped = failed = 0
   completed = True
-  for source in sorted(map_root.glob("*/*/*")):
+  if progress:
+    print(f"stop_index: scanning {total} map tiles in {map_root}", flush=True)
+
+  for position, source in enumerate(sources, 1):
     if not should_continue():
       completed = False
-      cloudlog.warning("stop_index: offroad build interrupted; remaining tiles deferred")
+      message = f"stop_index: offroad build interrupted at {position - 1}/{total}; remaining tiles deferred"
+      cloudlog.warning(message)
+      if progress:
+        print(message, flush=True)
       break
+
     database = index_root(map_root) / source.relative_to(map_root).with_name(source.name + ".db")
     try:
-      if len(source.name.split("_")) != 4 or _is_current(database, _stamp(source)):
-        continue
-      build_tile(schema, source, database)
-      built += 1
+      if _is_current(database, _stamp(source)):
+        skipped += 1
+      else:
+        build_tile(schema, source, database)
+        built += 1
     except Exception:
+      failed += 1
       cloudlog.exception("stop_index.build_failed")
+      if progress:
+        print(f"stop_index: FAILED {position}/{total}: {source.name}", flush=True)
+
+    if progress and (position == 1 or position % 10 == 0 or position == total):
+      print(
+        f"stop_index: {position}/{total} tiles checked; "
+        f"built={built}, current={skipped}, failed={failed}",
+        flush=True,
+      )
 
   # Only prune orphaned indexes after a complete pass. Never clean up after an
   # onroad transition, when this build may have been interrupted.
   if completed and should_continue():
+    removed = 0
     for database in index_root(map_root).glob("*/*/*.db"):
       if not (map_root / database.relative_to(index_root(map_root)).with_name(database.name[:-3])).is_file():
         database.unlink(missing_ok=True)
+        removed += 1
+    if progress and removed:
+      print(f"stop_index: removed {removed} obsolete index databases", flush=True)
+
+  if progress:
+    status = "complete" if completed and should_continue() else "interrupted"
+    print(
+      f"stop_index: {status}; total={total}, built={built}, "
+      f"already_current={skipped}, failed={failed}",
+      flush=True,
+    )
   return built
 
 
@@ -252,30 +287,36 @@ class StopIndex:
 
 
 def main():
-  """One-shot offroad index build; the manager starts/stops this process offroad."""
-  os.nice(19)
+  """One-shot index build; on-device execution is strictly offroad-only."""
+  try:
+    os.nice(19)
+  except (AttributeError, OSError):
+    pass
+
   params = Params()
 
-  def is_offroad():
-    return params.get_bool("IsOffroad")
+  # A desktop/WSL run is a separate offline maintenance environment. On comma,
+  # the manager's IsOffroad state is mandatory and is rechecked between tiles.
+  def is_safe_to_build():
+    return PC or params.get_bool("IsOffroad")
 
-  if not is_offroad():
-    cloudlog.warning("stop_index: refusing to build while onroad")
+  if not is_safe_to_build():
+    message = "stop_index: REFUSED — device is not confirmed offroad"
+    print(message, flush=True)
+    cloudlog.warning(message)
     return
 
   started = time.monotonic()
   map_root = default_map_root()
-  built = build_all(map_root, should_continue=is_offroad)
+  print(f"stop_index: starting one-shot build (offroad/desktop); map_root={map_root}", flush=True)
+  built = build_all(map_root, should_continue=is_safe_to_build, progress=True)
   elapsed = time.monotonic() - started
-  if is_offroad():
-    cloudlog.info(
-      f"stop_index: finished one-shot build; built={built} "
-      f"elapsed={elapsed:.1f}s map_root={map_root}"
-    )
+  if is_safe_to_build():
+    message = f"stop_index: finished; newly_built={built}; elapsed={elapsed:.1f}s"
   else:
-    cloudlog.warning(
-      f"stop_index: stopped on onroad transition; built={built} elapsed={elapsed:.1f}s"
-    )
+    message = f"stop_index: STOPPED after onroad transition; newly_built={built}; elapsed={elapsed:.1f}s"
+  print(message, flush=True)
+  cloudlog.info(message)
 
 
 if __name__ == "__main__":
