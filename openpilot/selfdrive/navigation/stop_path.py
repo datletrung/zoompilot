@@ -1,6 +1,7 @@
 """Road-relative matching of OSM stop controls for map-assisted stopping."""
 import math
 import time
+from collections import defaultdict
 
 import numpy as np
 
@@ -8,6 +9,10 @@ EARTH_RADIUS_M = 6371008.8
 ROAD_MATCH_MAX_LATERAL_M = 15.0
 ROAD_MATCH_MAX_HEADING_ERROR_DEG = 55.0
 FEATURE_MATCH_MAX_LATERAL_M = 12.0
+SIGNAL_JUNCTION_MAX_DISTANCE_M = 35.0
+SIGNAL_JUNCTION_MAX_LATERAL_M = 35.0
+SIGNAL_JUNCTION_MAX_STATION_ERROR_M = 20.0
+SIGNAL_JUNCTION_MAX_HEADING_ERROR_DEG = 65.0
 OFF_WAY_SIGN_MATCH_MAX_LATERAL_M = 4.0
 ROUTE_MATCH_MAX_LATERAL_M = 25.0
 ROUTE_HEADING_MAX_ERROR_DEG = 65.0
@@ -176,6 +181,56 @@ def _road_node_index(node_ids, feature_id):
     elif value == feature_id:
       return index
   return None
+
+
+def annotate_road_topology(roads, features=None):
+  """Attach shared OSM-node junctions and node-to-way membership.
+
+  Offline way geometry stores coordinates, while Offline.nodes retains OSM IDs.
+  The index reconstructs those IDs at each way vertex; shared IDs are the
+  reliable signal that two drivable ways meet at an intersection.
+  """
+  ways_by_node = defaultdict(set)
+
+  for road in roads or ():
+    way_id = road.get("id", road.get("way_id"))
+    if way_id is None:
+      continue
+    for vertex_ids in road.get("node_ids", ()):
+      node_values = vertex_ids if isinstance(vertex_ids, (list, tuple, set)) else (vertex_ids,)
+      for node_id in node_values:
+        if node_id is not None:
+          ways_by_node[node_id].add(way_id)
+
+  for road in roads or ():
+    way_id = road.get("id", road.get("way_id"))
+    node_ids = road.get("node_ids", ())
+    coordinates = road.get("coordinates", ())
+    junctions = {}
+    for index, (vertex_ids, coordinate) in enumerate(zip(node_ids, coordinates)):
+      node_values = vertex_ids if isinstance(vertex_ids, (list, tuple, set)) else (vertex_ids,)
+      for node_id in node_values:
+        if node_id is None:
+          continue
+        connected_way_ids = ways_by_node.get(node_id, set()) - {way_id}
+        if connected_way_ids:
+          junctions[node_id] = {
+            "node_id": node_id,
+            "longitude": float(coordinate[0]),
+            "latitude": float(coordinate[1]),
+            "way_ids": sorted(connected_way_ids),
+            "vertex_index": index,
+          }
+    road["junctions"] = list(junctions.values())
+
+  for feature in features or ():
+    feature_id = feature.get("id")
+    way_ids = sorted(ways_by_node.get(feature_id, ()))
+    feature["way_ids"] = way_ids
+    feature["intersection_ids"] = [feature_id] if len(way_ids) > 1 else []
+
+  return roads, features
+
 
 
 def _feature_direction_matches(feature, road, travel_bearing):

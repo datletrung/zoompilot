@@ -2,6 +2,7 @@ import pytest
 
 from openpilot.selfdrive.navigation.stop_path import (
   FEATURE_MATCH_MAX_LATERAL_M,
+  annotate_road_topology,
   project_stop_features_on_roads,
   select_stop_target,
 )
@@ -439,3 +440,38 @@ class TestStopTargetTracker:
     assert tracker.update([], 10.0, now=1.3) is None
     assert tracker.target is None
     assert tracker.last_state == "passed"
+
+
+
+def test_road_topology_records_shared_osm_nodes_and_signal_membership():
+  roads = [
+    {
+      "id": 100,
+      "node_ids": [1, 2, 3],
+      "coordinates": [(-0.001, 0.0), (0.0, 0.0), (0.001, 0.0)],
+    },
+    {
+      "id": 200,
+      "node_ids": [4, 2, 5],
+      "coordinates": [(0.0, -0.001), (0.0, 0.0), (0.0, 0.001)],
+    },
+  ]
+  features = [
+    {"kind": "traffic_signals", "id": 2},
+    {"kind": "traffic_signals", "id": 99},
+  ]
+
+  annotate_road_topology(roads, features)
+
+  assert roads[0]["junctions"] == [{
+    "node_id": 2,
+    "longitude": 0.0,
+    "latitude": 0.0,
+    "way_ids": [200],
+    "vertex_index": 1,
+  }]
+  assert roads[1]["junctions"][0]["way_ids"] == [100]
+  assert features[0]["way_ids"] == [100, 200]
+  assert features[0]["intersection_ids"] == [2]
+  assert features[1]["way_ids"] == []
+  assert features[1]["intersection_ids"] == []

@@ -17,9 +17,9 @@ import capnp
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.navigation.stop_path import project_stop_features_on_roads
+from openpilot.selfdrive.navigation.stop_path import annotate_road_topology, project_stop_features_on_roads
 
-VERSION = 2  # node_ids now retain every OSM node at each rounded way vertex
+VERSION = 3  # persist shared-node intersection topology for off-way signal association
 CELL = 0.005          # degrees, about 550 m north-south
 KEEP_RADIUS = 2       # roads are kept this many cells around a signal / stop line
 NON_DRIVABLE = {"footway", "path", "cycleway", "steps", "pedestrian", "bridleway",
@@ -106,6 +106,7 @@ def _decode(schema, source):
       features.append({"kind": "traffic_signals", "id": int(node.id), "tags": tags,
                        "longitude": node.longitude, "latitude": node.latitude,
                        "coordinates": [(node.longitude, node.latitude)]})
+  annotate_road_topology(roads, features)
   return roads, features
 
 
@@ -220,7 +221,12 @@ class StopIndex:
         for feature in cell_features:
           features.setdefault((feature["kind"], feature["id"]), feature)
 
-    self._key, self._data = key, (list(roads.values()), list(features.values()))
+    road_items = list(roads.values())
+    feature_items = list(features.values())
+    # Recompute after combining adjacent tiles so junctions crossing tile
+    # boundaries retain their connected-way relationships.
+    annotate_road_topology(road_items, feature_items)
+    self._key, self._data = key, (road_items, feature_items)
     return self._data
 
   def query(self, tiles, longitude, latitude, bearing, max_distance_m=250.0, route=None):
