@@ -38,6 +38,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.roll_in import RollIn
 from openpilot.sunnypilot.selfdrive.controls.lib.stock_gap import StockGap
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
 from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
+  MAP_STOP_MIN_SPEED_MPS, MAP_STOP_LINE_BUFFER, MAP_TRAFFIC_SIGNAL_BUFFER,
   MODEL_SLOWING_MIN_DECEL, RedLightAssist,
 )
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -271,10 +272,27 @@ class LongitudinalPlannerSP:
     map_features = self._get_osm_stop_features()
     map_stop_target = self._get_osm_stop_target()
 
-    try:
-      min_model_decel = float(self.params.get("RedLightAssistMinDecel", return_default=True) or MODEL_SLOWING_MIN_DECEL)
-    except (TypeError, ValueError):
-      min_model_decel = MODEL_SLOWING_MIN_DECEL
+    def get_float_param(key, default, minimum, maximum):
+      try:
+        value = float(self.params.get(key, return_default=True))
+        if not math.isfinite(value):
+          return default
+        return float(np.clip(value, minimum, maximum))
+      except (TypeError, ValueError, OverflowError):
+        return default
+
+    min_model_decel = get_float_param(
+      "RedLightAssistMinDecel", MODEL_SLOWING_MIN_DECEL, 0.2, 2.5,
+    )
+    min_speed = get_float_param(
+      "RedLightAssistMinSpeed", MAP_STOP_MIN_SPEED_MPS, 3.0, 12.0,
+    )
+    stop_line_buffer = get_float_param(
+      "RedLightAssistStopLineBuffer", MAP_STOP_LINE_BUFFER, 0.0, 30.0,
+    )
+    traffic_signal_buffer = get_float_param(
+      "RedLightAssistTrafficLightBuffer", MAP_TRAFFIC_SIGNAL_BUFFER, 0.0, 30.0,
+    )
 
     lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     assisted_accel = self.red_light_assist.update(
@@ -282,6 +300,9 @@ class LongitudinalPlannerSP:
       map_features=map_features,
       map_stop_target=map_stop_target,
       min_model_decel=min_model_decel,
+      min_speed=min_speed,
+      stop_line_buffer=stop_line_buffer,
+      traffic_signal_buffer=traffic_signal_buffer,
     )
     self.red_light_assist_active = self.red_light_assist.is_assisting(a_e2e, assisted_accel)
     return assisted_accel

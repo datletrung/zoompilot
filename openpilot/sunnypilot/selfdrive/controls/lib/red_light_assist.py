@@ -30,8 +30,9 @@ MODEL_SLOWING_MIN_DECEL_MAX = 2.5
 MODEL_ACCEL_RELEASE_MIN = 0.05
 MODEL_ACCEL_RELEASE_SPEED_DELTA = 0.3
 ASSIST_OUTPUT_EPSILON = 0.01
-MAP_STOP_LINE_BUFFER = 2.0
-MAP_TRAFFIC_SIGNAL_BUFFER = 5.0
+MAP_STOP_LINE_BUFFER = 5.0
+MAP_TRAFFIC_SIGNAL_BUFFER = 15.0
+MAP_STOP_MIN_SPEED_MPS = 6.0
 MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN = 30.0
 
 MODEL_STOP_SPEED_THRESHOLD = 0.75
@@ -73,7 +74,7 @@ class RedLightAssist:
             and output_accel < model_accel - ASSIST_OUTPUT_EPSILON)
 
   @staticmethod
-  def _model_speed_windows(vel, v_ego):
+  def _model_speed_windows(vel, v_ego, min_speed=MAP_STOP_MIN_SPEED_MPS):
     """Return robust early/future model speeds and their mean prediction interval."""
     try:
       vel = np.asarray(vel, dtype=float)
@@ -83,7 +84,7 @@ class RedLightAssist:
     if vel.ndim != 1:
       return None
     n = min(len(vel), len(times))
-    if n < 4 or not np.isfinite(v_ego) or v_ego < V_MIN:
+    if n < 4 or not np.isfinite(v_ego) or v_ego < min_speed:
       return None
 
     vel, times = vel[:n], times[:n]
@@ -104,18 +105,18 @@ class RedLightAssist:
     return initial_speed, future_speed, future_time - initial_time
 
   @classmethod
-  def model_predicted_deceleration(cls, vel, v_ego):
+  def model_predicted_deceleration(cls, vel, v_ego, min_speed=MAP_STOP_MIN_SPEED_MPS):
     """Average predicted deceleration (m/s^2) across the next 1–2 seconds."""
-    windows = cls._model_speed_windows(vel, v_ego)
+    windows = cls._model_speed_windows(vel, v_ego, min_speed)
     if windows is None:
       return 0.0
     initial_speed, future_speed, elapsed = windows
     return max(0.0, (initial_speed - future_speed) / elapsed)
 
   @classmethod
-  def model_predicts_acceleration(cls, vel, v_ego):
+  def model_predicts_acceleration(cls, vel, v_ego, min_speed=MAP_STOP_MIN_SPEED_MPS):
     """Detect a meaningful predicted speed increase, including before action accel turns positive."""
-    windows = cls._model_speed_windows(vel, v_ego)
+    windows = cls._model_speed_windows(vel, v_ego, min_speed)
     if windows is None:
       return False
     initial_speed, future_speed, _ = windows
@@ -179,7 +180,8 @@ class RedLightAssist:
 
   @classmethod
   def model_predicts_stop_at_target(cls, model, v_ego, target_distance,
-                                    min_model_decel=MODEL_SLOWING_MIN_DECEL):
+                                    min_model_decel=MODEL_SLOWING_MIN_DECEL,
+                                    min_speed=MAP_STOP_MIN_SPEED_MPS):
     """Recognize a stop at the mapped line, not a generic curve-related slowdown."""
     try:
       target_distance = float(target_distance)
@@ -193,7 +195,7 @@ class RedLightAssist:
 
     n = min(len(velocity), len(times), len(position))
     if (n < 5 or not np.isfinite(target_distance) or not np.isfinite(v_ego)
-        or v_ego < V_MIN):
+        or v_ego < min_speed):
       return False
     velocity, times, position = velocity[:n], times[:n], position[:n]
     if (not np.all(np.isfinite(velocity)) or not np.all(np.isfinite(times))
@@ -212,11 +214,11 @@ class RedLightAssist:
       after_tolerance = max(MODEL_STOP_AFTER_LINE_TOLERANCE, v_ego * 0.25)
       return -before_tolerance <= delta <= after_tolerance
 
-    deceleration = cls.model_predicted_deceleration(velocity, v_ego)
+    deceleration = cls.model_predicted_deceleration(velocity, v_ego, min_speed)
     if deceleration < min_model_decel:
       return False
 
-    windows = cls._model_speed_windows(velocity, v_ego)
+    windows = cls._model_speed_windows(velocity, v_ego, min_speed)
     if windows is None:
       return False
     _, future_speed, _ = windows
@@ -236,8 +238,12 @@ class RedLightAssist:
     return lateral_acceleration <= MODEL_CURVE_LATERAL_ACCEL_THRESHOLD
 
   @staticmethod
-  def _map_stop_distance(map_features, map_stop_target=None):
-    """Return the nearest valid mapped stop line/signal within 250 m and its buffer."""
+  def _map_stop_distance(map_features, map_stop_target=None,
+                         stop_line_buffer=MAP_STOP_LINE_BUFFER,
+                         traffic_signal_buffer=MAP_TRAFFIC_SIGNAL_BUFFER):
+    """Return the nearest valid mapped stop line/signal and its configured buffer."""
+    stop_line_buffer = float(np.clip(stop_line_buffer, 0.0, 30.0))
+    traffic_signal_buffer = float(np.clip(traffic_signal_buffer, 0.0, 30.0))
     if isinstance(map_stop_target, dict):
       try:
         distance = float(map_stop_target.get("distance_m"))
@@ -267,8 +273,8 @@ class RedLightAssist:
                 and line_lateral <= MAP_STOP_LATERAL_TOLERANCE):
               stop_lines.append(line_distance)
           if stop_lines:
-            return min(stop_lines), True, MAP_STOP_LINE_BUFFER
-        map_buffer = MAP_STOP_LINE_BUFFER if kind == "stop_line" else MAP_TRAFFIC_SIGNAL_BUFFER
+            return min(stop_lines), True, stop_line_buffer
+        map_buffer = stop_line_buffer if kind == "stop_line" else traffic_signal_buffer
         return distance, True, map_buffer
 
     candidates = []
@@ -287,7 +293,7 @@ class RedLightAssist:
         continue
 
       if kind in ("stop_line", "traffic_signals"):
-        buffer = MAP_STOP_LINE_BUFFER if kind == "stop_line" else MAP_TRAFFIC_SIGNAL_BUFFER
+        buffer = stop_line_buffer if kind == "stop_line" else traffic_signal_buffer
         candidates.append((distance, buffer))
         confirmed = True
       elif kind in ("stop", "give_way", "crossing", "level_crossing"):
@@ -357,7 +363,10 @@ class RedLightAssist:
     self.a_out = 0.0
 
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
-             map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL):
+             map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL,
+             min_speed=MAP_STOP_MIN_SPEED_MPS,
+             stop_line_buffer=MAP_STOP_LINE_BUFFER,
+             traffic_signal_buffer=MAP_TRAFFIC_SIGNAL_BUFFER):
     """Apply map braking only while the current model trajectory predicts this stop.
 
     The stop-target tracker is a distance estimator: it dead-reckons from vehicle speed
@@ -368,16 +377,38 @@ class RedLightAssist:
       self.reset()
       return a_model
 
+    try:
+      min_speed = float(min_speed)
+      if not np.isfinite(min_speed):
+        min_speed = MAP_STOP_MIN_SPEED_MPS
+    except (TypeError, ValueError, OverflowError):
+      min_speed = MAP_STOP_MIN_SPEED_MPS
+    min_speed = float(np.clip(min_speed, 3.0, 12.0))
+    try:
+      stop_line_buffer = float(stop_line_buffer)
+      if not np.isfinite(stop_line_buffer):
+        stop_line_buffer = MAP_STOP_LINE_BUFFER
+    except (TypeError, ValueError, OverflowError):
+      stop_line_buffer = MAP_STOP_LINE_BUFFER
+    stop_line_buffer = float(np.clip(stop_line_buffer, 0.0, 30.0))
+    try:
+      traffic_signal_buffer = float(traffic_signal_buffer)
+      if not np.isfinite(traffic_signal_buffer):
+        traffic_signal_buffer = MAP_TRAFFIC_SIGNAL_BUFFER
+    except (TypeError, ValueError, OverflowError):
+      traffic_signal_buffer = MAP_TRAFFIC_SIGNAL_BUFFER
+    traffic_signal_buffer = float(np.clip(traffic_signal_buffer, 0.0, 30.0))
+
     tracked_map_target = self._track_map_stop_target(
       map_features, map_stop_target, v_ego,
     )
     mapped_stop, self.last_map_confirmed, mapped_buffer = self._map_stop_distance(
-      [], tracked_map_target,
+      [], tracked_map_target, stop_line_buffer, traffic_signal_buffer,
     )
 
     # Radar lead handling remains authoritative. A lead present means the normal
     # longitudinal planner owns the stop/slowdown, including releasing prior map assist.
-    if lead_present or v_ego < V_MIN:
+    if lead_present or v_ego < min_speed:
       self._release_assist()
       return a_model
 
@@ -385,7 +416,7 @@ class RedLightAssist:
     # Hand control straight back to the model on either acceleration signal. Do not
     # debounce, fade, or retain map braking against a predicted green-light departure.
     if (a_model > MODEL_ACCEL_RELEASE_MIN
-        or self.model_predicts_acceleration(velocity, v_ego)):
+        or self.model_predicts_acceleration(velocity, v_ego, min_speed)):
       self._release_assist()
       return a_model
 
@@ -404,7 +435,7 @@ class RedLightAssist:
     stop_intent = (
       mapped_stop is not None
       and self.model_predicts_stop_at_target(
-        model, v_ego, mapped_stop - mapped_buffer, min_model_decel,
+        model, v_ego, mapped_stop - mapped_buffer, min_model_decel, min_speed,
       )
     )
     distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0

@@ -195,7 +195,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RedLightAssist", {PERSISTENT | BACKUP, BOOL, "0"}},  // map-only stop assist
     {"RedLightAssistMode", {PERSISTENT | BACKUP, INT, "0"}},  // deprecated: retained for one-time map-only migration
     {"RedLightAssistMinDecel", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // minimum model-predicted deceleration, m/s^2
-    {"RedLightAssistMinLatchTime", {PERSISTENT | BACKUP, FLOAT, "0.5"}},  // seconds the map/deceleration trigger must persist
+    {"RedLightAssistMinSpeed", {PERSISTENT | BACKUP, FLOAT, "6.0"}},  // minimum activation speed, m/s
+    {"RedLightAssistTrafficLightBuffer", {PERSISTENT | BACKUP, FLOAT, "15.0"}},  // stop short of mapped traffic signals, metres
+    {"RedLightAssistStopLineBuffer", {PERSISTENT | BACKUP, FLOAT, "5.0"}},  // stop short of mapped stop lines, metres
+    {"RedLightAssistMinLatchTime", {PERSISTENT | BACKUP, FLOAT, "0.5"}},  // deprecated: unused legacy latch setting
     {"RedLightAssistModeMigrated", {PERSISTENT | BACKUP, BOOL}},
     {"RedLightAssistMapOnlyMigrated", {PERSISTENT | BACKUP, BOOL}},
     {"MapboxToken", {PERSISTENT | DONT_LOG, STRING}},
