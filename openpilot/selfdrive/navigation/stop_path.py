@@ -371,6 +371,7 @@ def _select_road_paths(roads, origin, bearing):
         "node_ids": node_ids,
         "way_id": road.get("id"),
         "tags": road.get("tags") or {},
+        "junctions": road.get("junctions", ()),
         "reversed": direction_alignment < 0.0,
         "ego_station": projection[0],
       }
@@ -398,8 +399,71 @@ def _segment_intersection_fraction(a, b, c, d):
   return None
 
 
+def _inferred_signal_station(feature, path, road, point, origin, travel_bearing):
+  """Associate an unplaced signal with a connected approach junction.
+
+  This is deliberately stricter than a larger lateral-distance threshold:
+  the signal must be near a shared OSM node on this exact approach, at nearly
+  the same station along the road. Signals mapped onto another road are not
+  reassigned to this approach.
+  """
+  projection = _project_point(path, point)
+  if projection is None or projection[1] > SIGNAL_JUNCTION_MAX_LATERAL_M:
+    return None
+
+  candidates = []
+  for junction in road.get("junctions", ()):
+    try:
+      junction_point = _geo_to_local(
+        (junction["longitude"], junction["latitude"]), origin,
+      )
+    except (KeyError, TypeError, ValueError, OverflowError):
+      continue
+
+    junction_distance = float(np.linalg.norm(point - junction_point))
+    if junction_distance > SIGNAL_JUNCTION_MAX_DISTANCE_M:
+      continue
+
+    junction_projection = _project_point(path, junction_point)
+    if junction_projection is None:
+      continue
+    station_error = abs(projection[0] - junction_projection[0])
+    if station_error > SIGNAL_JUNCTION_MAX_STATION_ERROR_M:
+      continue
+
+    approach_bearing = _bearing_at_station(
+      path, max(0.0, junction_projection[0] - 8.0),
+    )
+    if approach_bearing is None:
+      continue
+    heading_error = abs(_angle_difference(approach_bearing, travel_bearing))
+    if heading_error > SIGNAL_JUNCTION_MAX_HEADING_ERROR_DEG:
+      continue
+
+    score = junction_distance + station_error * 0.75 + heading_error * 0.05
+    candidates.append((score, junction))
+
+  if not candidates:
+    return None
+
+  candidates.sort(key=lambda item: item[0])
+  # Two similarly plausible intersections mean the map does not identify
+  # which one this signal belongs to. Leave it visible as unassociated.
+  if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 5.0:
+    return None
+
+  junction = candidates[0][1]
+  return (
+    projection[0],
+    projection[1],
+    "intersection_inferred",
+    0.7,
+    junction.get("node_id"),
+  )
+
+
 def _feature_station(feature, path, road, origin, travel_bearing):
-  """Find a stop feature's station on the selected road path and its lateral offset."""
+  """Return station, lateral offset, association, confidence and intersection ID."""
   kind = feature.get("kind")
   coordinates = feature.get("coordinates") or ()
   if not coordinates:
@@ -413,16 +477,17 @@ def _feature_station(feature, path, road, origin, travel_bearing):
   except (TypeError, ValueError):
     return None
 
-  # A signal node on the selected way is the strongest available OSM association.
   feature_id = feature.get("id")
   node_ids = road.get("node_ids", ())
-  if kind != "stop_line" and _road_node_index(node_ids, feature_id) is not None:
+  node_index = _road_node_index(node_ids, feature_id) if kind != "stop_line" else None
+  if node_index is not None:
     if not _feature_direction_matches(feature, road, travel_bearing):
       return None
-    node_index = _road_node_index(node_ids, feature_id)
     if node_index < len(path):
       station = float(np.sum(np.linalg.norm(np.diff(path[:node_index + 1], axis=0), axis=1)))
-      return station, 0.0
+      intersection_ids = feature.get("intersection_ids") or ()
+      intersection_id = intersection_ids[0] if intersection_ids else None
+      return station, 0.0, "way_member", 1.0, intersection_id
 
   if kind == "stop_line" and len(points) >= 2:
     lengths = np.linalg.norm(np.diff(path, axis=0), axis=1)
@@ -436,17 +501,35 @@ def _feature_station(feature, path, road, origin, travel_bearing):
         fraction = _segment_intersection_fraction(start, end, line_start, line_end)
         if fraction is not None:
           intersections.append(float(stations[road_index] + fraction * road_length))
-    # A stop line must physically cross the selected approach. Merely being
-    # close to the road is not enough at a multi-approach intersection.
-    return (min(intersections), 0.0) if intersections else None
+    # A stop line must physically cross the selected approach.
+    if intersections:
+      return min(intersections), 0.0, "stop_line", 1.0, None
+    return None
 
   if kind == "traffic_signals":
-    # A separate signal pole is usable only when its explicit facing direction
-    # points toward this approach. Nearby cross-street poles are otherwise ambiguous.
+    tags = feature.get("tags") or {}
+    direction = tags.get("traffic_signals:direction")
+    if direction is None:
+      direction = tags.get("direction")
+
+    if direction is None:
+      # A signal explicitly attached to another way belongs to that way,
+      # not to this approach. Only genuinely unplaced nodes are inferred
+      # through the connected intersection topology.
+      feature_way_ids = set(feature.get("way_ids") or ())
+      if feature_way_ids:
+        return None
+      point = np.mean(points, axis=0) if len(points) > 1 else points[0]
+      return _inferred_signal_station(
+        feature, path, road, point, origin, travel_bearing,
+      )
+
     if not _feature_direction_matches(feature, road, travel_bearing):
       return None
-  elif kind in ("stop", "give_way") and not _feature_direction_matches(feature, road, travel_bearing):
-    return None
+
+  elif kind in ("stop", "give_way"):
+    if not _feature_direction_matches(feature, road, travel_bearing):
+      return None
 
   point = np.mean(points, axis=0) if len(points) > 1 else points[0]
   projection = _project_point(path, point)
@@ -457,8 +540,9 @@ def _feature_station(feature, path, road, origin, travel_bearing):
   )
   if projection is None or projection[1] > max_lateral:
     return None
-  return projection[0], projection[1]
 
+  association = "direction_tag" if kind == "traffic_signals" else "mapped_geometry"
+  return projection[0], projection[1], association, 0.9, None
 
 def project_stop_features_on_roads(roads, features, longitude, latitude, bearing,
                                    max_distance_m=250.0, route=None):
@@ -467,6 +551,7 @@ def project_stop_features_on_roads(roads, features, longitude, latitude, bearing
   An empty list means a road was found but none of the supplied stop controls matched it.
   """
   origin = (float(longitude), float(latitude))
+  annotate_road_topology(roads, features)
   route_context = _route_context(route, origin, bearing)
   approach_bearing = route_context["bearing"] if route_context is not None else float(bearing)
   roads = _select_road_paths(roads, origin, approach_bearing)
@@ -487,7 +572,7 @@ def project_stop_features_on_roads(roads, features, longitude, latitude, bearing
       station = _feature_station(feature, path, road, origin, approach_bearing)
       if station is None:
         continue
-      feature_station, lateral = station
+      feature_station, lateral, association, confidence, intersection_id = station
       distance = feature_station - ego_station
       if not (-25.0 <= distance <= max_distance_m):
         continue
@@ -499,12 +584,16 @@ def project_stop_features_on_roads(roads, features, longitude, latitude, bearing
       item["distance_m"] = float(distance)
       item["lateral_m"] = float(lateral)
       item["approach_way_id"] = road.get("way_id")
+      item["association"] = association
+      item["confidence"] = float(confidence)
+      if intersection_id is not None:
+        item["intersection_id"] = intersection_id
       if movement is not None:
         item["route_movement"] = movement
         item["route_turn_degrees"] = turn_degrees
       key = (kind, feature.get("id"))
       previous = best_by_feature.get(key)
-      score = float(lateral) + max(0.0, float(road["score"])) * 0.1
+      score = float(lateral) + max(0.0, float(road["score"])) * 0.1 - float(confidence) * 0.5
       if previous is None or score < previous[0]:
         best_by_feature[key] = (score, item)
 

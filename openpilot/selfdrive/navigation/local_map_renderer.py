@@ -15,7 +15,11 @@ import numpy as np
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.stop_index import StopIndex
-from openpilot.selfdrive.navigation.stop_path import StopTargetTracker, project_stop_features_on_roads
+from openpilot.selfdrive.navigation.stop_path import (
+  StopTargetTracker,
+  annotate_road_topology,
+  project_stop_features_on_roads,
+)
 
 EARTH_CIRCUMFERENCE = 40075016.68557849
 
@@ -925,6 +929,7 @@ class LocalMapRenderer:
             "coordinates": [(node_longitude, node_latitude)],
           })
 
+        annotate_road_topology(road_features, stop_features)
         tile = self._tile_from_records(records)
         self._stop_feature_cache[key] = stop_features
         self._stop_feature_cache.move_to_end(key)
@@ -944,21 +949,17 @@ class LocalMapRenderer:
         self.cache.popitem(last=False)
       return tile
 
-  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
-                                 route=None):
-    """Return controls associated with the current incoming road approach.
-
-    Ambiguous nearby signals are deliberately omitted when no road way can be matched.
-    """
-    longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
-    max_distance_m = max(0.0, float(max_distance_m))
+  def _load_stop_query_data(self, longitude, latitude, max_distance_m):
+    """Load stop features and road topology from the index or tile cache."""
     if self.stop_index is not None:
-      tiles = [self._tile_path(south, west) for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)]
-      return self.stop_index.query(tiles, longitude, latitude, bearing, max_distance_m=max_distance_m, route=route)
+      tiles = [
+        self._tile_path(south, west)
+        for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)
+      ]
+      return self.stop_index._load(tiles, longitude, latitude, max_distance_m)
 
     stop_features = []
     road_features = []
-
     for south, west in self._window_tile_indices(longitude, latitude, max_distance_m):
       self._load_tile(south, west)
       key = (round(south, 6), round(west, 6))
@@ -971,14 +972,152 @@ class LocalMapRenderer:
           self._road_feature_cache.move_to_end(key)
       stop_features.extend(features)
       road_features.extend(roads)
+    annotate_road_topology(road_features, stop_features)
+    return road_features, stop_features
 
+  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
+                                 route=None):
+    """Return controls associated with the current incoming road approach."""
+    longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
+    max_distance_m = max(0.0, float(max_distance_m))
+    roads, stop_features = self._load_stop_query_data(longitude, latitude, max_distance_m)
     road_matches = project_stop_features_on_roads(
-      road_features, stop_features, longitude, latitude, bearing,
+      roads, stop_features, longitude, latitude, bearing,
       max_distance_m=max_distance_m, route=route,
     )
-    # A broad heading-only fallback can select a light on the cross street.
-    # No trustworthy road association means there is no safe signal target.
     return road_matches if road_matches is not None else []
+
+  def get_stop_feature_overlay(self, longitude, latitude, bearing, max_distance_m=250.0,
+                               route=None):
+    """Return forward traffic lights for map display, including unassociated lights.
+
+    Only associated features are sent to map-assisted stopping. Unassociated
+    signals remain visible as dim markers so map-data gaps can be diagnosed.
+    """
+    longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
+    max_distance_m = max(0.0, float(max_distance_m))
+    roads, features = self._load_stop_query_data(longitude, latitude, max_distance_m)
+    matches = project_stop_features_on_roads(
+      roads, features, longitude, latitude, bearing,
+      max_distance_m=max_distance_m, route=route,
+    )
+    matched = {
+      (feature.get("kind"), feature.get("id")): feature
+      for feature in (matches or ())
+    }
+
+    angle = math.radians(bearing)
+    sin_b, cos_b = math.sin(angle), math.cos(angle)
+    markers = []
+    for feature in features:
+      if feature.get("kind") != "traffic_signals":
+        continue
+      try:
+        feature_lon = float(feature["longitude"])
+        feature_lat = float(feature["latitude"])
+        east, north = _geo_to_local(
+          feature_lon, feature_lat, longitude, latitude,
+        )
+      except (KeyError, TypeError, ValueError, OverflowError):
+        continue
+      forward = float(east * sin_b + north * cos_b)
+      lateral = float(east * cos_b - north * sin_b)
+      if forward < -10.0 or forward > max_distance_m or abs(lateral) > 120.0:
+        continue
+
+      marker = {
+        "kind": "traffic_signals",
+        "id": feature.get("id"),
+        "longitude": feature_lon,
+        "latitude": feature_lat,
+        "distance_m": math.hypot(east, north),
+        "lateral_m": lateral,
+        "association": "unassociated",
+        "confidence": 0.0,
+      }
+      association = matched.get(("traffic_signals", feature.get("id")))
+      if association is not None:
+        marker.update({
+          "association": association.get("association", "unassociated"),
+          "confidence": association.get("confidence", 0.0),
+          "approach_way_id": association.get("approach_way_id"),
+          "intersection_id": association.get("intersection_id"),
+          "distance_m": association.get("distance_m", marker["distance_m"]),
+          "lateral_m": association.get("lateral_m", marker["lateral_m"]),
+        })
+      markers.append(marker)
+
+    return sorted(markers, key=lambda item: item["distance_m"])
+
+  def _draw_stop_feature_overlay(self, image, features, longitude, latitude, bearing, camera, zoom):
+    """Draw mapped traffic-light symbols; confirmed, inferred and unknown differ."""
+    angle = math.radians(float(bearing))
+    sin_b, cos_b = math.sin(angle), math.cos(angle)
+
+    for feature in features or ():
+      try:
+        east, north = _geo_to_local(
+          feature["longitude"], feature["latitude"], longitude, latitude,
+        )
+      except (KeyError, TypeError, ValueError, OverflowError):
+        continue
+
+      right = (east * cos_b - north * sin_b) * zoom
+      forward = (east * sin_b + north * cos_b) * zoom
+      depth = forward * camera["cos"] + camera["height"] * camera["sin"]
+      if not math.isfinite(depth) or depth <= 1.0 or forward < -5.0:
+        continue
+
+      screen_x = camera["ego_x"] + camera["focal_x"] * right / depth
+      screen_y = camera["horizon_y"] + camera["focal"] * (
+        camera["height"] * camera["cos"] - forward * camera["sin"]
+      ) / depth
+      if not (math.isfinite(screen_x) and math.isfinite(screen_y)):
+        continue
+      if not (-12 <= screen_x < SIZE + 12 and -12 <= screen_y < SIZE + 12):
+        continue
+
+      center_x, center_y = int(round(screen_x)), int(round(screen_y))
+      scale = min(1.25, max(0.45, camera["reference_depth"] / depth))
+      width = max(6, int(round(10 * scale)))
+      height = max(14, int(round(22 * scale)))
+      half_width = width // 2
+      half_height = height // 2
+      x0, y0 = center_x - half_width, center_y - half_height
+      x1, y1 = center_x + half_width, center_y + half_height
+
+      association = feature.get("association", "unassociated")
+      if association == "way_member":
+        frame, bulbs, thickness = 255, (255, 175, 95), 2
+      elif association == "intersection_inferred":
+        frame, bulbs, thickness = 195, (195, 140, 85), 1
+      elif association == "direction_tag":
+        frame, bulbs, thickness = 225, (225, 160, 90), 1
+      else:
+        frame, bulbs, thickness = 105, (105, 105, 105), 1
+
+      if association == "intersection_inferred":
+        cv2.circle(image, (center_x, center_y), max(5, half_height + 3), 145, 1, cv2.LINE_AA)
+
+      cv2.rectangle(image, (x0, y0), (x1, y1), frame, thickness, cv2.LINE_AA)
+      cv2.rectangle(
+        image, (x0 + 2, y0 + 2), (x1 - 2, y1 - 2),
+        BACKGROUND, -1, cv2.LINE_AA,
+      )
+
+      bulb_y = (y0 + max(3, int(round(4 * scale))),
+                center_y,
+                y1 - max(3, int(round(4 * scale))))
+      radius = max(1, int(round(1.6 * scale)))
+      for y, value in zip(bulb_y, bulbs):
+        bulb_thickness = 1 if association == "unassociated" else -1
+        cv2.circle(image, (center_x, y), radius, value, bulb_thickness, cv2.LINE_AA)
+
+      cv2.line(
+        image, (center_x, y1), (center_x, y1 + max(2, int(round(4 * scale)))),
+        frame, 1, cv2.LINE_AA,
+      )
+
 
 
   def update_vehicle_position(self, longitude, latitude, bearing, speed_mps=None,
@@ -1050,6 +1189,9 @@ class LocalMapRenderer:
       "distance_m": distance,
       "lateral_m": float(selected.get("lateral_m", 0.0)),
       "approach_way_id": selected.get("approach_way_id"),
+      "association": selected.get("association"),
+      "confidence": selected.get("confidence"),
+      "intersection_id": selected.get("intersection_id"),
       "route_movement": selected.get("route_movement"),
       "route_turn_degrees": selected.get("route_turn_degrees"),
       "timestamp": time.monotonic(),
@@ -1966,6 +2108,21 @@ class LocalMapRenderer:
         _draw_polyline(image, route_pixels, ROUTE_CASING_COLOR, route_casing_width)
         _draw_polyline(image, route_pixels, ROUTE_COLOR, route_width)
 
+    stop_marker_count = 0
+    if self.stop_index is not None:
+      try:
+        stop_markers = self.get_stop_feature_overlay(
+          predicted_longitude, predicted_latitude, render_bearing,
+          max_distance_m=250.0, route=route,
+        )
+        self._draw_stop_feature_overlay(
+          image, stop_markers, predicted_longitude, predicted_latitude,
+          render_bearing, camera, zoom,
+        )
+        stop_marker_count = len(stop_markers)
+      except Exception:
+        logging.exception("mapsd renderer: traffic-signal overlay failed")
+
     _draw_vehicle(image)
     route_draw_ms = (time.perf_counter() - stage_start) * 1000.0
 
@@ -1976,6 +2133,7 @@ class LocalMapRenderer:
       "warp_ms": warp_ms,
       "check_ms": check_ms,
       "route_draw_ms": route_draw_ms,
+      "stop_marker_count": stop_marker_count,
       "total_ms": total_ms,
       "road_count": sum(layer["ways"] for layer in self._layers if layer is not None),
       "tile_count": len(self.cache),

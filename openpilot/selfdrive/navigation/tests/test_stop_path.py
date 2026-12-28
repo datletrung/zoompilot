@@ -475,3 +475,64 @@ def test_road_topology_records_shared_osm_nodes_and_signal_membership():
   assert features[0]["intersection_ids"] == [2]
   assert features[1]["way_ids"] == []
   assert features[1]["intersection_ids"] == []
+
+
+
+def test_unplaced_signal_near_connected_intersection_matches_current_approach():
+  roads = [
+    {
+      "id": 100,
+      "node_ids": [1, 2],
+      "coordinates": [(-0.001, 0.0), (0.0, 0.0)],
+      "tags": {"highway": "primary"},
+    },
+    {
+      "id": 200,
+      "node_ids": [3, 2, 4],
+      "coordinates": [(0.0, -0.001), (0.0, 0.0), (0.0, 0.001)],
+      "tags": {"highway": "secondary"},
+    },
+  ]
+  signal = {
+    "kind": "traffic_signals",
+    "id": 99,
+    "longitude": 0.0,
+    "latitude": 0.0002,
+    "coordinates": [(0.0, 0.0002)],
+    "tags": {"highway": "traffic_signals"},
+  }
+
+  matches = project_stop_features_on_roads(
+    roads, [signal], longitude=-0.0005, latitude=0.0, bearing=90.0,
+  )
+
+  assert len(matches) == 1
+  assert matches[0]["id"] == 99
+  assert matches[0]["approach_way_id"] == 100
+  assert matches[0]["association"] == "intersection_inferred"
+  assert matches[0]["confidence"] == pytest.approx(0.7)
+  assert matches[0]["intersection_id"] == 2
+  assert matches[0]["lateral_m"] == pytest.approx(22.2, abs=1.0)
+
+
+def test_unplaced_signal_without_topological_intersection_is_not_associated():
+  road = {
+    "id": 300,
+    "node_ids": [1, 2],
+    "coordinates": [(-0.001, 0.0), (0.001, 0.0)],
+    "tags": {"highway": "primary"},
+  }
+  signal = {
+    "kind": "traffic_signals",
+    "id": 99,
+    "longitude": 0.0002,
+    "latitude": 0.0002,
+    "coordinates": [(0.0002, 0.0002)],
+    "tags": {"highway": "traffic_signals"},
+  }
+
+  matches = project_stop_features_on_roads(
+    [road], [signal], longitude=-0.0005, latitude=0.0, bearing=90.0,
+  )
+
+  assert matches == []

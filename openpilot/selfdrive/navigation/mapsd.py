@@ -97,7 +97,7 @@ class MapRenderWorker:
       try:
         if self._renderer is None:
           from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
-          self._renderer = LocalMapRenderer()
+          self._renderer = LocalMapRenderer(use_stop_index=True)
           cloudlog.info(f"mapsd: renderer map directory: {self._renderer.map_root}")
 
         revision = snapshot["route_revision"]
