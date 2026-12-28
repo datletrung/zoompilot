@@ -338,10 +338,16 @@ class StopFeatureWorker:
           self._last_query_log = finished_at
           average_ms = 1000.0 * sum(self._query_durations) / max(1, len(self._query_durations))
           maximum_ms = 1000.0 * max(self._query_durations, default=0.0)
+          target_distance = (
+            float(target["distance_m"])
+            if target is not None and target.get("valid", False) else None
+          )
           cloudlog.info(
             f"mapsd stop query: last={duration * 1000.0:.1f}ms "
             f"avg={average_ms:.1f}ms max={maximum_ms:.1f}ms "
-            f"distance_prediction={query_elapsed * 1000.0:.1f}ms"
+            f"distance_prediction={query_elapsed * 1000.0:.1f}ms "
+            f"features={len(features)} target_distance_m={target_distance} "
+            f"route_points={len(snapshot['route'])}"
           )
         next_query_at = time.monotonic() + STOP_FEATURE_QUERY_INTERVAL_SECONDS
 
