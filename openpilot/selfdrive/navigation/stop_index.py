@@ -19,7 +19,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.stop_path import project_stop_features_on_roads
 
-VERSION = 1
+VERSION = 2  # node_ids now retain every OSM node at each rounded way vertex
 CELL = 0.005          # degrees, about 550 m north-south
 KEEP_RADIUS = 2       # roads are kept this many cells around a signal / stop line
 NON_DRIVABLE = {"footway", "path", "cycleway", "steps", "pedestrian", "bridleway",
