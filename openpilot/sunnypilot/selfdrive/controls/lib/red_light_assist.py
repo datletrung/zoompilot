@@ -17,9 +17,12 @@ RED_LIGHT_BUFFER = 15.0
 # interface's current PID acceleration limits again before commanding actuators.
 RED_LIGHT_A_MAX = abs(ACCEL_MIN)
 RED_LIGHT_A_MIN = 0.3
-V_MIN = 6.0
+# ModelV2 trajectory-based stop detection remains useful below urban-road speeds.
+# Keep a low-speed floor for new activations; an active stop is not disabled by it.
+V_MIN = 1.0
 J_OUT = 2.5
 OFF_FRAMES = 10
+MODEL_ACCEL_RELEASE_FRAMES = 3
 MAP_STOP_LATERAL_TOLERANCE = 12.0
 MAP_STOP_MAX_DISTANCE = 250.0
 
@@ -53,6 +56,7 @@ class RedLightAssist:
     self.off_cnt = 0
     self.active = False
     self.a_out = 0.0
+    self.accel_release_cnt = 0
     self.last_map_confirmed = False
     self.map_target_tracker = StopTargetTracker()
     self.map_target_tracker_time = 0.0
@@ -61,6 +65,7 @@ class RedLightAssist:
     self.off_cnt = 0
     self.active = False
     self.a_out = 0.0
+    self.accel_release_cnt = 0
     self.last_map_confirmed = False
     self.map_target_tracker.reset()
     self.map_target_tracker_time = 0.0
@@ -79,8 +84,13 @@ class RedLightAssist:
   @staticmethod
   def _model_speed_windows(vel, v_ego):
     """Return robust early/future model speeds and their mean prediction interval."""
-    vel = np.asarray(vel, dtype=float)
+    try:
+      vel = np.asarray(vel, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+      return None
     times = np.asarray(ModelConstants.T_IDXS, dtype=float)
+    if vel.ndim != 1:
+      return None
     n = min(len(vel), len(times))
     if n < 4 or not np.isfinite(v_ego) or v_ego < V_MIN:
       return None
@@ -200,12 +210,9 @@ class RedLightAssist:
         or np.any(np.diff(times) <= 0.0)):
       return False
 
-    # A positive model stop decision is the fastest semantic signal. The selected
-    # map target anchors that decision to the current road approach.
-    action = getattr(model, "action", None)
-    if bool(getattr(action, "shouldStop", False)):
-      return True
-
+    # model.action.shouldStop is a standstill/hold decision, not an early signal
+    # that the model intends to stop at this mapped target. Stop intent must come
+    # from the predicted velocity and position trajectory.
     target_position = max(0.0, target_distance)
     predicted_stop_position = cls._model_stop_position(model, velocity, times)
     if predicted_stop_position is not None:
@@ -315,8 +322,12 @@ class RedLightAssist:
         lateral = abs(float(candidate.get("lateral_m", 0.0)))
       except (TypeError, ValueError, OverflowError, AttributeError):
         return
+      # Only latch a newly observed target that is still ahead of the vehicle.
+      # An already latched target is dead-reckoned separately until the tracker
+      # marks it passed, so negative distance here must not create a new target.
       if (not np.isfinite(distance) or not np.isfinite(lateral)
-          or distance > MAP_STOP_MAX_DISTANCE or lateral > MAP_STOP_LATERAL_TOLERANCE):
+          or distance <= 0.0 or distance > MAP_STOP_MAX_DISTANCE
+          or lateral > MAP_STOP_LATERAL_TOLERANCE):
         return
       item = {
         "kind": kind,
@@ -357,7 +368,12 @@ class RedLightAssist:
 
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
              map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL):
-    """Apply map-based braking only while the model continues to predict slowing."""
+    """Use ModelV2's predicted speed/position to stop at a mapped control.
+
+    A mapped feature alone never triggers braking. Once trajectory evidence confirms a
+    stop at that target, keep the request latched until the target is completed or the
+    model clearly predicts acceleration away from it.
+    """
     if reset_state or not np.isfinite(v_ego) or not np.isfinite(a_model):
       self.reset()
       return a_model
@@ -365,14 +381,11 @@ class RedLightAssist:
     tracked_map_target = self._track_map_stop_target(
       map_features, map_stop_target, v_ego,
     )
-
-    # Release braking immediately on a green-light acceleration prediction, but
-    # retain the physical stop target until the car stops or passes it.
-    if (a_model > MODEL_ACCEL_RELEASE_MIN
-        or self.model_predicts_acceleration(model.velocity.x, v_ego)):
-      self._release_assist()
-      self.last_map_confirmed = tracked_map_target is not None
-      return a_model
+    # Lead presence is not a blanket veto: the predicted ego stopping position must
+    # still match this mapped line, so a lead stopping elsewhere does not qualify.
+    mapped_stop, self.last_map_confirmed, mapped_buffer = self._map_stop_distance(
+      [], tracked_map_target,
+    )
 
     try:
       min_model_decel = float(min_model_decel)
@@ -384,44 +397,53 @@ class RedLightAssist:
       min_model_decel, MODEL_SLOWING_MIN_DECEL_MIN, MODEL_SLOWING_MIN_DECEL_MAX,
     ))
 
-    allowed = (not lead_present) and v_ego >= V_MIN
-    mapped_stop = None
-    mapped_buffer = RED_LIGHT_BUFFER
-    if allowed:
-      mapped_stop, self.last_map_confirmed, mapped_buffer = self._map_stop_distance(
-        [], tracked_map_target,
-      )
+    velocity = getattr(getattr(model, "velocity", None), "x", [])
+    trajectory_accelerating = self.model_predicts_acceleration(velocity, v_ego)
+    if a_model > MODEL_ACCEL_RELEASE_MIN:
+      self.accel_release_cnt += 1
     else:
-      self.last_map_confirmed = tracked_map_target is not None
+      self.accel_release_cnt = 0
+
+    # A predicted speed increase is decisive. The scalar acceleration candidate can
+    # briefly go positive while the trajectory is still braking, so require it to
+    # persist for a few model frames before treating it as a green-light release.
+    release_requested = (
+      trajectory_accelerating
+      or self.accel_release_cnt >= MODEL_ACCEL_RELEASE_FRAMES
+    )
+    if release_requested:
+      self._release_assist()
+      return a_model
 
     stop_intent = (
-      allowed and mapped_stop is not None
+      mapped_stop is not None
       and self.model_predicts_stop_at_target(
         model, v_ego, mapped_stop - mapped_buffer, min_model_decel,
       )
     )
-    distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
-    required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if stop_intent else 0.0
-    map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
 
-    if map_stop_requested:
-      self.off_cnt = 0
-      self.active = True
-      # Apply the required deceleration immediately, capped at the planner/car limit.
-      # LongControl enforces the vehicle interface's live PID limits downstream.
-      self.a_out = float(max(ACCEL_MIN, -required_decel))
-    elif self.active:
-      self.off_cnt += 1
-
-    if not self.active:
+    # Do not initiate from a map feature or a standstill hold flag alone.
+    if not self.active and not stop_intent:
       return a_model
 
-    if map_stop_requested:
-      self.a_out = float(max(ACCEL_MIN, -required_decel))
+    if stop_intent:
+      self.active = True
+
+    if mapped_stop is not None:
+      # Once activated, retain braking while the same tracked physical target remains.
+      # This prevents one noisy model frame from dropping the request mid-approach.
+      self.off_cnt = 0
+      distance_to_target = max(0.0, mapped_stop - mapped_buffer)
+      required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0))
+      requested_decel = max(RED_LIGHT_A_MIN, required_decel)
+      self.a_out = float(max(ACCEL_MIN, -requested_decel))
     else:
+      # The tracker has completed/passed the target. Fade out instead of dropping a
+      # previously commanded deceleration in one planner frame.
+      self.off_cnt += 1
       self.a_out = float(min(0.0, self.a_out + J_OUT * self.dt))
 
-    if not map_stop_requested and self.off_cnt >= OFF_FRAMES and self.a_out > -0.01:
+    if mapped_stop is None and self.off_cnt >= OFF_FRAMES and self.a_out > -0.01:
       self.reset()
       return a_model
     return min(a_model, self.a_out)
