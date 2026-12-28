@@ -790,10 +790,14 @@ class LocalMapRenderer:
 
         # Way.nodes contains Coordinates (latitude/longitude), not MapNode
         # objects. Recover IDs for tagged nodes from Offline.nodes by position.
-        node_ids_by_coordinate = {
-          (round(float(node.longitude), 7), round(float(node.latitude), 7)): int(node.id)
-          for node in offline.nodes
-        }
+        # Preserve all OSM node IDs at each coordinate. A single-value dict
+        # silently drops way membership when nodes share a rounded location.
+        node_ids_by_coordinate = defaultdict(list)
+        for node in offline.nodes:
+          node_ids_by_coordinate[(
+            round(float(node.longitude), 7),
+            round(float(node.latitude), 7),
+          )].append(int(node.id))
 
         for way in offline.ways:
           if len(way.nodes) < 2:
@@ -847,7 +851,7 @@ class LocalMapRenderer:
                 node_ids_by_coordinate.get((
                   round(float(node.longitude), 7),
                   round(float(node.latitude), 7),
-                ))
+                ), [])
                 for node in way.nodes
               ],
               "tags": tags,
