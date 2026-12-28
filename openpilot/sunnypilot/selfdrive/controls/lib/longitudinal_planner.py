@@ -301,11 +301,14 @@ class LongitudinalPlannerSP:
       "RedLightAssistTrafficLightBuffer", MAP_TRAFFIC_SIGNAL_BUFFER, 0.0, 30.0,
     )
 
-    lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
+    leads = [x for x in (sm['radarState'].leadOne, sm['radarState'].leadTwo) if x.present]
+    lead = bool(leads)
+    lead_distance = min((x.dRel for x in leads), default=None)
     assisted_accel = self.red_light_assist.update(
       sm['modelV2'], v_ego, a_e2e, lead, reset_state,
       map_features=map_features,
       map_stop_target=map_stop_target,
+      lead_distance=lead_distance,
       min_model_decel=min_model_decel,
       min_speed=min_speed,
       stop_line_buffer=stop_line_buffer,

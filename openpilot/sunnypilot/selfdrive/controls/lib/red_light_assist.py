@@ -17,6 +17,8 @@ RED_LIGHT_BUFFER = 15.0
 # interface's current PID acceleration limits again before commanding actuators.
 RED_LIGHT_A_MAX = abs(ACCEL_MIN)
 RED_LIGHT_A_MIN = 0.3
+# Don't *start* assisting a stop that needs more than this (late yellow: carry on).
+RED_LIGHT_START_A_MAX = 3.0
 V_MIN = 6.0
 MAP_STOP_LATERAL_TOLERANCE = 12.0
 MAP_STOP_MAX_DISTANCE = 250.0
@@ -34,12 +36,14 @@ MAP_STOP_LINE_BUFFER = 5.0
 MAP_TRAFFIC_SIGNAL_BUFFER = 15.0
 MAP_STOP_MIN_SPEED_MPS = 6.0
 MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN = 30.0
+# A lead farther than this past the mapped stop does not veto the assist.
+LEAD_PAST_STOP_MARGIN = 5.0
 
 MODEL_STOP_SPEED_THRESHOLD = 0.75
 MODEL_STOP_STABLE_SPEED = 1.5
 MODEL_STOP_STABLE_DURATION = 0.5
 MODEL_STOP_BEFORE_LINE_TOLERANCE = 15.0
-MODEL_STOP_AFTER_LINE_TOLERANCE = 5.0
+MODEL_STOP_AFTER_LINE_TOLERANCE = 25.0
 MODEL_STOP_PROJECTION_BEFORE_TOLERANCE = 20.0
 MODEL_STOP_PROJECTION_AFTER_TOLERANCE = 40.0
 MODEL_CURVE_LATERAL_ACCEL_THRESHOLD = 1.0
@@ -52,6 +56,7 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
+    self.started_target = None
     self.map_target_tracker = StopTargetTracker()
     self.map_target_tracker_time = 0.0
 
@@ -59,6 +64,7 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
+    self.started_target = None
     self.map_target_tracker.reset()
     self.map_target_tracker_time = 0.0
 
@@ -211,7 +217,7 @@ class RedLightAssist:
     if predicted_stop_position is not None:
       delta = predicted_stop_position - target_position
       before_tolerance = max(MODEL_STOP_BEFORE_LINE_TOLERANCE, v_ego * 0.75)
-      after_tolerance = max(MODEL_STOP_AFTER_LINE_TOLERANCE, v_ego * 0.25)
+      after_tolerance = max(MODEL_STOP_AFTER_LINE_TOLERANCE, v_ego * 1.5)
       return -before_tolerance <= delta <= after_tolerance
 
     deceleration = cls.model_predicted_deceleration(velocity, v_ego, min_speed)
@@ -366,7 +372,8 @@ class RedLightAssist:
              map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL,
              min_speed=MAP_STOP_MIN_SPEED_MPS,
              stop_line_buffer=MAP_STOP_LINE_BUFFER,
-             traffic_signal_buffer=MAP_TRAFFIC_SIGNAL_BUFFER):
+             traffic_signal_buffer=MAP_TRAFFIC_SIGNAL_BUFFER,
+             lead_distance=None):
     """Apply map braking only while the current model trajectory predicts this stop.
 
     The stop-target tracker is a distance estimator: it dead-reckons from vehicle speed
@@ -406,9 +413,13 @@ class RedLightAssist:
       [], tracked_map_target, stop_line_buffer, traffic_signal_buffer,
     )
 
-    # Radar lead handling remains authoritative. A lead present means the normal
-    # longitudinal planner owns the stop/slowdown, including releasing prior map assist.
-    if lead_present or v_ego < min_speed:
+    # A lead at or short of the stop belongs to the normal lead planner. One well past
+    # it (already through the intersection) must not cancel our own stop. The assist
+    # only takes min(), so it never weakens lead braking.
+    lead_past_stop = (mapped_stop is not None and lead_distance is not None
+                      and np.isfinite(lead_distance)
+                      and lead_distance > mapped_stop + LEAD_PAST_STOP_MARGIN)
+    if (lead_present and not lead_past_stop) or v_ego < min_speed:
       self._release_assist()
       return a_model
 
@@ -441,6 +452,16 @@ class RedLightAssist:
     distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
     required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if stop_intent else 0.0
     map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
+
+    # The start limit applies once per target, so a one-frame prediction dropout
+    # partway through a hard stop can't lock the assist out.
+    if map_stop_requested:
+      target = (tracked_map_target["target_kind"], tracked_map_target["target_id"])
+      if target != self.started_target:
+        if required_decel > RED_LIGHT_START_A_MAX:
+          map_stop_requested = False
+        else:
+          self.started_target = target
 
     # No braking latch: this frame's model prediction either requests Map Stop or it
     # does not. A missing/changed prediction returns control to the model immediately.

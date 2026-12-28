@@ -349,8 +349,9 @@ class TestMapStopReleaseAndBraking:
     assert not rla.active
     assert rla.a_out == 0.0
 
-  def test_stop_request_uses_the_full_available_braking_limit_immediately(self):
+  def test_stop_request_uses_the_full_braking_limit_once_started(self):
     rla = RedLightAssist()
+    rla.started_target = ("traffic_signals", signal(6.0).get("target_id"))
     result = rla.update(
       make_model(v_ego=30.0, stop_distance=1.0), 30.0, 0.0, False, False,
       map_stop_target=signal(6.0),
@@ -414,3 +415,17 @@ class TestLatchedMapTarget:
       rla.update(make_model(v_ego=0.0), 0.0, 0.0, False, False, map_stop_target=target)
     assert rla.map_target_tracker.target is None
     assert ("traffic_signals", 7) in rla.map_target_tracker.completed_keys
+
+
+@pytest.mark.parametrize("distance, expected", [(80.0, True), (50.0, False)])
+def test_start_decel_limit_and_reengage(distance, expected):
+  v = 18.0
+  times = np.asarray(ModelConstants.T_IDXS)
+  decel = v ** 2 / (2 * (distance - 15.0))
+  t = np.minimum(times, v / decel)
+  model = SimpleNamespace(velocity=SimpleNamespace(x=v - decel * t),
+                          position=SimpleNamespace(x=v * t - 0.5 * decel * t ** 2, y=0 * times))
+  features = [{"kind": "traffic_signals", "id": 1, "distance_m": distance, "lateral_m": 0.0}]
+  assist = RedLightAssist()
+  assist.update(model, v, -1.0, False, False, map_features=features)
+  assert assist.active is expected
