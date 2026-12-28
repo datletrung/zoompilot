@@ -124,7 +124,7 @@ class TestMapStopActivation:
   def test_explicit_predicted_stop_at_the_mapped_line_triggers_immediately(self):
     rla = RedLightAssist()
     result = rla.update(
-      make_model(stop_distance=145.0), 20.0, 0.0, False, False,
+      make_model(stop_distance=135.0), 20.0, 0.0, False, False,
       map_stop_target=signal(150.0),
     )
     assert rla.active
