@@ -70,6 +70,8 @@ HORIZON_Y_RATIO = 0.08
 GPS_NEW_FIX_THRESHOLD_METERS = 0.15
 GPS_STALE_SECONDS = 2.5
 POSITION_PREDICTION_LEAD_SECONDS = 0.18
+POSITION_PREDICTION_RENDER_MARGIN_SECONDS = 0.08
+MAX_POSITION_PREDICTION_LEAD_SECONDS = 0.5
 POSITION_VELOCITY_SMOOTHING_SECONDS = 0.35
 POSITION_ALPHA_MOVING = 0.75
 POSITION_ALPHA_STATIONARY = 0.12
@@ -82,6 +84,23 @@ MAX_GPS_PREDICTION_SECONDS = 2.0
 MAX_GPS_PREDICTION_DISTANCE_METERS = 75.0
 GPS_FUTURE_TIMESTAMP_TOLERANCE_SECONDS = 1.0
 GPS_AGE_STATS_WINDOW = 31
+
+
+def _adaptive_position_prediction_lead(render_ms):
+  """Estimate the forward prediction needed for the next map frame to reach display."""
+  try:
+    render_seconds = max(0.0, float(render_ms)) / 1000.0
+  except (TypeError, ValueError, OverflowError):
+    render_seconds = 0.0
+  if not math.isfinite(render_seconds):
+    render_seconds = 0.0
+  return min(
+    MAX_POSITION_PREDICTION_LEAD_SECONDS,
+    max(
+      POSITION_PREDICTION_LEAD_SECONDS,
+      render_seconds + POSITION_PREDICTION_RENDER_MARGIN_SECONDS,
+    ),
+  )
 
 ROAD_WIDTH_REFERENCE_METERS = 65.0
 MIN_ROAD_WIDTH_SCALE = 0.30
@@ -689,6 +708,7 @@ class LocalMapRenderer:
     self._gps_prediction_seconds = 0.0
     self._gps_prediction_distance_m = 0.0
     self._gps_prediction_clamped = False
+    self._last_position_prediction_lead_seconds = POSITION_PREDICTION_LEAD_SECONDS
 
     if not self.map_root.is_dir():
       raise FileNotFoundError(
@@ -950,7 +970,7 @@ class LocalMapRenderer:
 
 
   def update_vehicle_position(self, longitude, latitude, bearing, speed_mps=None,
-                              gps_timestamp_ms=None):
+                              gps_timestamp_ms=None, prediction_lead_seconds=None):
     """Advance the shared GPS estimator and return its present-time vehicle pose.
 
     Call once per mapsd cycle and pass the returned state to render() so the
@@ -968,6 +988,7 @@ class LocalMapRenderer:
       bearing,
       speed_mps,
       gps_timestamp_ms,
+      prediction_lead_seconds,
     )
 
     pose_bearing = float(bearing) if bearing is not None else 0.0
@@ -983,6 +1004,7 @@ class LocalMapRenderer:
       "speed_mps": float(current_speed),
       "pitch_degrees": float(pitch_degrees),
       "zoom": float(zoom),
+      "position_prediction_lead_seconds": float(self._last_position_prediction_lead_seconds),
     }
 
   def get_stop_line_distance(self, longitude, latitude, bearing,
@@ -1375,7 +1397,8 @@ class LocalMapRenderer:
     return True, age, prediction_age, age > MAX_GPS_PREDICTION_SECONDS
 
   def _update_speed_and_pitch(
-    self, longitude, latitude, bearing, speed_mps, gps_timestamp_ms=None
+    self, longitude, latitude, bearing, speed_mps, gps_timestamp_ms=None,
+    prediction_lead_seconds=None,
   ):
     """Correct GPS latency, smooth the position, and update camera pitch.
 
@@ -1596,10 +1619,21 @@ class LocalMapRenderer:
         new_anchor[1],
       )
 
-    predicted_position = (
-      self._position_en
-      + self._velocity_en * POSITION_PREDICTION_LEAD_SECONDS
-    )
+    if prediction_lead_seconds is None:
+      prediction_lead_seconds = _adaptive_position_prediction_lead(
+        self.last_render_stats.get("total_ms", 0.0),
+      )
+    try:
+      prediction_lead_seconds = float(prediction_lead_seconds)
+    except (TypeError, ValueError, OverflowError):
+      prediction_lead_seconds = POSITION_PREDICTION_LEAD_SECONDS
+    if not math.isfinite(prediction_lead_seconds):
+      prediction_lead_seconds = POSITION_PREDICTION_LEAD_SECONDS
+    prediction_lead_seconds = float(np.clip(
+      prediction_lead_seconds, 0.0, MAX_POSITION_PREDICTION_LEAD_SECONDS,
+    ))
+    self._last_position_prediction_lead_seconds = prediction_lead_seconds
+    predicted_position = self._position_en + self._velocity_en * prediction_lead_seconds
     predicted_longitude, predicted_latitude = _local_to_geo(
       predicted_position[0],
       predicted_position[1],
@@ -1763,6 +1797,9 @@ class LocalMapRenderer:
     """Keep a rolling frame-time window and log it periodically."""
 
     self._render_stats.append(stats)
+    # This is consumed by the next render's position extrapolation. Keep it
+    # current every frame rather than only refreshing it during periodic logs.
+    self.last_render_stats = dict(stats)
     now = time.monotonic()
     if now - self._last_stats_log < RENDER_STATS_LOG_INTERVAL_SECONDS:
       return
@@ -1941,6 +1978,10 @@ class LocalMapRenderer:
       "predicted_longitude": predicted_longitude,
       "predicted_latitude": predicted_latitude,
       "render_bearing": render_bearing,
+      "position_prediction_lead_seconds": (
+        float(position_state.get("position_prediction_lead_seconds", POSITION_PREDICTION_LEAD_SECONDS))
+        if position_state is not None else float(self._last_position_prediction_lead_seconds)
+      ),
       "gps_timestamp_valid": self._gps_timestamp_valid,
       "gps_age_seconds": self._gps_age_seconds,
       "gps_prediction_seconds": self._gps_prediction_seconds,

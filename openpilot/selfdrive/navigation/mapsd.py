@@ -20,6 +20,8 @@ from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.route import RouteTracker
 
 RETRY_SECONDS = 10
+STOP_FEATURE_QUERY_INTERVAL_SECONDS = 0.10
+STOP_FEATURE_MAX_GPS_AGE_SECONDS = 2.5
 
 class MapRenderWorker:
   """Render map frames asynchronously, isolated from stop-feature processing."""
@@ -31,6 +33,7 @@ class MapRenderWorker:
     self._pending = None
     self._image = blank_image
     self._timestamp = 0
+    self._epoch = 0
     self._renderer = None
     self._tracker = None
     self._prefetched_revision = -1
@@ -43,8 +46,16 @@ class MapRenderWorker:
     # Replace pending work with the newest state; never accumulate old frames.
     with self._condition:
       if not self._closed:
-        self._pending = snapshot
+        self._pending = (self._epoch, snapshot)
         self._condition.notify()
+
+  def clear(self):
+    with self._condition:
+      self._epoch += 1
+      self._pending = None
+      self._image = self.blank_image
+      self._timestamp = 0
+      self._condition.notify_all()
 
   def get_frame(self):
     with self._lock:
@@ -67,7 +78,7 @@ class MapRenderWorker:
           self._condition.wait()
         if self._closed:
           break
-        snapshot = self._pending
+        epoch, snapshot = self._pending
         self._pending = None
 
       if time.monotonic() < self._retry_at:
@@ -75,8 +86,9 @@ class MapRenderWorker:
 
       route = snapshot["route"]
       if len(route) < 2:
-        with self._lock:
-          self._image, self._timestamp = self.blank_image, 0
+        with self._condition:
+          if epoch == self._epoch:
+            self._image, self._timestamp = self.blank_image, 0
         continue
 
       try:
@@ -116,9 +128,14 @@ class MapRenderWorker:
         if valid and image is not None:
           image = np.asarray(image)
           if image.shape == (SIZE, SIZE):
-            with self._lock:
-              self._image = image
-              self._timestamp = snapshot["log_mono_time"]
+            with self._condition:
+              newer_pending = (
+                self._pending is not None
+                and self._pending[1]["log_mono_time"] > snapshot["log_mono_time"]
+              )
+              if epoch == self._epoch and not newer_pending:
+                self._image = image
+                self._timestamp = snapshot["log_mono_time"]
             continue
           cloudlog.warning(f"mapsd: renderer returned unexpected image shape {image.shape}")
 
@@ -137,14 +154,194 @@ class MapRenderWorker:
     self._thread.join(timeout=1.0)
 
 
+def _advance_stop_feature_distances(features, speed_mps, elapsed_seconds):
+  """Advance each mapped feature from query time to the time it is published."""
+  try:
+    speed = max(0.0, float(speed_mps))
+    elapsed = max(0.0, float(elapsed_seconds))
+  except (TypeError, ValueError, OverflowError):
+    return [dict(feature) for feature in features or []]
+  if not np.isfinite(speed) or not np.isfinite(elapsed):
+    return [dict(feature) for feature in features or []]
+
+  travelled = speed * elapsed
+  advanced = []
+  for feature in features or []:
+    item = dict(feature)
+    try:
+      distance = float(item.get("distance_m"))
+      if np.isfinite(distance):
+        # Keep negative values: they tell the target tracker the feature was passed.
+        item["distance_m"] = distance - travelled
+    except (TypeError, ValueError, OverflowError):
+      pass
+    advanced.append(item)
+  return advanced
+
+
+class StopFeatureWorker:
+  """Offload OSM approach matching from mapsd's 20 Hz map-frame loop."""
+
+  def __init__(self, mem_params):
+    self.mem_params = mem_params
+    self._condition = threading.Condition()
+    self._pending = None
+    self._epoch = 0
+    self._closed = False
+    self._renderer = None
+    self._retry_at = 0.0
+    self._last_query_log = time.monotonic()
+    self._query_durations = []
+    self._thread = threading.Thread(target=self._run, name="mapsd-stop-features", daemon=True)
+    self._thread.start()
+
+  def submit(self, snapshot):
+    # Latest-only queue: slow processing never creates a backlog of old GPS poses.
+    with self._condition:
+      if not self._closed:
+        self._pending = (self._epoch, snapshot)
+        self._condition.notify()
+
+  def clear(self):
+    # Invalidate in-flight results before clearing Params, so an older GPS
+    # snapshot cannot republish a stop target after GPS becomes unavailable.
+    with self._condition:
+      self._epoch += 1
+      self._pending = None
+      self._condition.notify_all()
+      self.mem_params.remove("OsmStopFeatures")
+      self.mem_params.remove("OsmStopLineDistance")
+
+  def _close_renderer(self):
+    if self._renderer is not None:
+      try:
+        self._renderer.close()
+      except Exception:
+        cloudlog.exception("mapsd.stop_renderer_close_failed")
+    self._renderer = None
+
+  def _publish(self, epoch, features, target):
+    with self._condition:
+      if self._closed or epoch != self._epoch:
+        return
+      published_at = time.monotonic()
+      self.mem_params.put(
+        "OsmStopFeatures",
+        json.dumps({"timestamp": published_at, "features": features}).encode(),
+        block=True,
+      )
+      if target is not None and target.get("valid", False):
+        target = dict(target)
+        target["timestamp"] = published_at
+        self.mem_params.put("OsmStopLineDistance", json.dumps(target).encode(), block=True)
+      else:
+        self.mem_params.remove("OsmStopLineDistance")
+
+  def _run(self):
+    next_query_at = 0.0
+    while True:
+      with self._condition:
+        while self._pending is None and not self._closed:
+          self._condition.wait()
+        if self._closed:
+          break
+        wait_seconds = next_query_at - time.monotonic()
+        if wait_seconds > 0.0:
+          self._condition.wait(timeout=wait_seconds)
+          continue
+        epoch, snapshot = self._pending
+        self._pending = None
+
+      if time.monotonic() < self._retry_at:
+        continue
+
+      query_started = time.monotonic()
+      try:
+        if self._renderer is None:
+          from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
+          self._renderer = LocalMapRenderer()
+          cloudlog.info(f"mapsd: stop-data map directory: {self._renderer.map_root}")
+
+        # Start with GPS-age compensation only. The measured query/processing
+        # time below advances every result to its publication instant.
+        stop_pose = self._renderer.update_vehicle_position(
+          snapshot["longitude"], snapshot["latitude"], snapshot["bearing"],
+          snapshot["speed_mps"], snapshot["gps_timestamp_ms"],
+          prediction_lead_seconds=0.0,
+        )
+        features = self._renderer.get_upcoming_stop_features(
+          stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
+          max_distance_m=250.0, route=snapshot["route"],
+        )
+
+        features_ready_at = time.monotonic()
+        query_elapsed = max(0.0, features_ready_at - query_started)
+        features = _advance_stop_feature_distances(
+          features, stop_pose["speed_mps"], query_elapsed,
+        )
+        target = self._renderer.get_stop_line_distance(
+          stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
+          max_distance_m=250.0, stop_features=features,
+        )
+
+        # Account for the small cost of target selection and serialization setup
+        # separately; features above already represent features_ready_at.
+        if target is not None and target.get("valid", False):
+          extra_elapsed = max(0.0, time.monotonic() - features_ready_at)
+          try:
+            target["distance_m"] = float(target["distance_m"]) - (
+              max(0.0, float(stop_pose["speed_mps"])) * extra_elapsed
+            )
+          except (TypeError, ValueError, OverflowError):
+            pass
+
+        self._publish(epoch, features, target)
+        finished_at = time.monotonic()
+        duration = max(0.0, finished_at - query_started)
+        self._query_durations.append(duration)
+        if len(self._query_durations) > 50:
+          self._query_durations.pop(0)
+        if finished_at - self._last_query_log >= 5.0:
+          self._last_query_log = finished_at
+          average_ms = 1000.0 * sum(self._query_durations) / max(1, len(self._query_durations))
+          maximum_ms = 1000.0 * max(self._query_durations, default=0.0)
+          cloudlog.info(
+            f"mapsd stop query: last={duration * 1000.0:.1f}ms "
+            f"avg={average_ms:.1f}ms max={maximum_ms:.1f}ms "
+            f"distance_prediction={query_elapsed * 1000.0:.1f}ms"
+          )
+        next_query_at = time.monotonic() + STOP_FEATURE_QUERY_INTERVAL_SECONDS
+
+      except Exception:
+        cloudlog.exception("mapsd.stop_calculation_failed")
+        with self._condition:
+          still_current = epoch == self._epoch and not self._closed
+        if still_current:
+          self.mem_params.remove("OsmStopFeatures")
+          self.mem_params.remove("OsmStopLineDistance")
+        self._close_renderer()
+        self._retry_at = time.monotonic() + RETRY_SECONDS
+        next_query_at = self._retry_at
+
+    self._close_renderer()
+
+  def close(self):
+    with self._condition:
+      self._closed = True
+      self._pending = None
+      self._condition.notify_all()
+    self._thread.join(timeout=2.0)
+    self.mem_params.remove("OsmStopFeatures")
+    self.mem_params.remove("OsmStopLineDistance")
+
+
 class MapsD:
   def __init__(self):
-    self.stop_renderer = None
-    self.stop_retry_at = 0.0
     self.renderer_worker = MapRenderWorker(np.zeros((SIZE, SIZE), dtype=np.uint8))
     self.route_revision = 0
     self.route = np.empty((0, 2), dtype=np.float64)
     self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
+    self.stop_worker = StopFeatureWorker(self.mem_params)
 
     self.blank_image = np.zeros((SIZE, SIZE), dtype=np.uint8)
 
@@ -244,6 +441,10 @@ class MapsD:
 
       if gps_timestamp_ms <= 0:
         return None
+      gps_age = time.time() - gps_timestamp_ms / 1000.0
+      if (not np.isfinite(gps_age) or gps_age < -1.0
+          or gps_age > STOP_FEATURE_MAX_GPS_AGE_SECONDS):
+        return None
 
       # Validate the messaging timestamp separately. This is a monotonic
       # timestamp used for VisionIPC synchronization, not GPS age prediction.
@@ -275,8 +476,8 @@ class MapsD:
     self._update_route(sm)
     gps_data = self._get_gps(sm)
     if gps_data is None:
-      self.mem_params.remove("OsmStopFeatures")
-      self.mem_params.remove("OsmStopLineDistance")
+      self.stop_worker.clear()
+      self.renderer_worker.clear()
       return self.renderer_worker.get_frame()
 
     (
@@ -284,46 +485,13 @@ class MapsD:
       gps_timestamp_ms, log_mono_time,
     ) = gps_data
 
-    # Stop-feature processing has its own renderer instance and runs on the
-    # main 20 Hz loop. It never waits for raster generation or frame delivery.
-    try:
-      if self.stop_renderer is None and time.monotonic() >= self.stop_retry_at:
-        from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
-        self.stop_renderer = LocalMapRenderer()
-        cloudlog.info(f"mapsd: stop-data map directory: {self.stop_renderer.map_root}")
-
-      if self.stop_renderer is not None:
-        stop_pose = self.stop_renderer.update_vehicle_position(
-          longitude, latitude, bearing, speed_mps, gps_timestamp_ms,
-        )
-        stop_features = self.stop_renderer.get_upcoming_stop_features(
-          stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
-          max_distance_m=250.0, route=self.route,
-        )
-        self.mem_params.put(
-          "OsmStopFeatures",
-          json.dumps({"timestamp": time.monotonic(), "features": stop_features}).encode(),
-          block=True,
-        )
-        stop_line_distance = self.stop_renderer.get_stop_line_distance(
-          stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
-          max_distance_m=250.0, stop_features=stop_features,
-        )
-        self.mem_params.put(
-          "OsmStopLineDistance", json.dumps(stop_line_distance).encode(), block=True,
-        )
-
-    except Exception:
-      cloudlog.exception("mapsd.stop_calculation_failed")
-      self.mem_params.remove("OsmStopFeatures")
-      self.mem_params.remove("OsmStopLineDistance")
-      if self.stop_renderer is not None:
-        try:
-          self.stop_renderer.close()
-        except Exception:
-          cloudlog.exception("mapsd.stop_renderer_close_failed")
-      self.stop_renderer = None
-      self.stop_retry_at = time.monotonic() + RETRY_SECONDS
+    # Stop-feature lookup runs independently; expensive road projection never
+    # blocks this 20 Hz map-frame loop.
+    self.stop_worker.submit({
+      "longitude": longitude, "latitude": latitude, "bearing": bearing,
+      "speed_mps": speed_mps, "gps_timestamp_ms": gps_timestamp_ms,
+      "route": self.route.copy(),
+    })
 
     # Latest-only handoff prevents slow rendering from accumulating stale
     # frames. Its estimator, map caches and failures are isolated from stop data.
@@ -337,18 +505,13 @@ class MapsD:
     return self.renderer_worker.get_frame()
 
   def close(self):
-    """Release stop-data and asynchronous renderer resources safely."""
-    if self.stop_renderer is not None:
-      try:
-        self.stop_renderer.close()
-      except Exception:
-        cloudlog.exception("mapsd.stop_renderer_close_failed")
-      self.stop_renderer = None
+    """Release map rendering and stop-feature worker resources."""
+    if self.stop_worker is not None:
+      self.stop_worker.close()
+      self.stop_worker = None
     if self.renderer_worker is not None:
       self.renderer_worker.close()
       self.renderer_worker = None
-    self.mem_params.remove("OsmStopFeatures")
-    self.mem_params.remove("OsmStopLineDistance")
 
 
 def main():

@@ -1,8 +1,9 @@
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from openpilot.selfdrive.navigation.mapsd import MapsD
+from openpilot.selfdrive.navigation.mapsd import MapsD, _advance_stop_feature_distances
 
 
 class FakeMemoryParams:
@@ -66,7 +67,7 @@ class FakeSubMaster:
         latitude=46.24,
         bearingDeg=90.0,
         speed=16.0,
-        unixTimestampMillis=1_800_000_000_000,
+        unixTimestampMillis=int(time.time() * 1000),
       ),
     }
 
@@ -93,3 +94,20 @@ def test_stop_features_are_published_with_gps_even_without_a_navigation_route():
   assert mapsd.stop_renderer.received_route is not None
   assert len(mapsd.stop_renderer.received_route) == 0
   mapsd.close()
+
+
+def test_stop_feature_distances_are_compensated_for_query_processing_time():
+  features = [
+    {"kind": "traffic_signals", "distance_m": 120.0},
+    {"kind": "stop_line", "distance_m": 45.0},
+  ]
+  advanced = _advance_stop_feature_distances(features, 20.0, 0.15)
+  assert advanced[0]["distance_m"] == 117.0
+  assert advanced[1]["distance_m"] == 42.0
+  assert features[0]["distance_m"] == 120.0
+
+
+def test_stop_feature_distance_compensation_keeps_negative_passed_distance():
+  features = [{"kind": "stop_line", "distance_m": 1.0}]
+  advanced = _advance_stop_feature_distances(features, 15.0, 0.2)
+  assert advanced[0]["distance_m"] == -2.0
