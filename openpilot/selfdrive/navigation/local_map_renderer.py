@@ -659,8 +659,6 @@ def _quantize_road_pixels(image):
 class LocalMapRenderer:
   def __init__(self, map_root=None, use_stop_index=False):
     if map_root is None:
-      map_root = os.environ.get("ZOOMPILOT_OFFLINE_MAP_DIR")
-    if map_root is None:
       map_root = Path(Paths.mapd_root()) / "offline"
 
     self.map_root = Path(map_root)
