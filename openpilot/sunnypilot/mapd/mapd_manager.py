@@ -19,6 +19,7 @@ from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.sunnypilot.mapd.live_map_data.osm_map_data import OsmMapData
 from openpilot.common.hardware.hw import Paths
 from openpilot.sunnypilot.mapd import MAPD_PATH
+from openpilot.sunnypilot.mapd.mapd_installer import VERSION, update_installed_version
 
 # PFEIFER - MAPD {{
 params = Params()
@@ -110,15 +111,14 @@ def filter_nations_and_states(nations: list[str], states: list[str] | None = Non
 
 
 def update_osm_db() -> None:
-  if params.get_bool("MapdCompactTileMigrationRequired"):
-    # Commit the refresh request before deleting the old-format tile directory.
-    # Keep offline_stop_index intact: it is independently versioned.
+  migration_required = params.get_bool("MapdCompactTileMigrationRequired")
+  if migration_required:
+    # Queue the refresh before deleting extended v1.13.1 tiles. Keep the
+    # independent SQLite index directory intact.
     params.put_bool("OsmDbUpdatesCheck", True, block=True)
     path = f"{Paths.mapd_root()}/offline"
     if os.path.exists(path):
       shutil.rmtree(path, ignore_errors=True)
-    params.remove("MapdCompactTileMigrationRequired")
-    cloudlog.info("mapd: removed v1.13.1 extended tiles; requesting compact v1.12.0 maps")
 
   if params.get_bool("OsmDbUpdatesCheck"):
     cleanup_old_osm_data(get_files_for_cleanup())
@@ -126,6 +126,10 @@ def update_osm_db() -> None:
     state = params.get("OsmStateName", return_default=True)
     filtered_nations, filtered_states = filter_nations_and_states([country], [state])
     request_refresh_osm_location_data(filtered_nations, filtered_states)
+    if migration_required:
+      # Clear only after the new compact-map download request is staged.
+      params.remove("MapdCompactTileMigrationRequired")
+      cloudlog.info("mapd: compact v1.12.0 map refresh requested; SQLite stop index preserved")
 
   if not mem_params.get("OSMDownloadBounds"):
     mem_params.put("OSMDownloadBounds", "", block=True)
@@ -136,6 +140,9 @@ def update_osm_db() -> None:
 
 
 def main_thread():
+  # The checked-in executable is upstream mapd v1.12.0. If Params still records
+  # v1.13.1, request a one-time compact-tile migration.
+  update_installed_version(VERSION, params, migrate_legacy_tiles=True)
   config_realtime_process([0, 1, 2, 3], 5)
 
   rk = Ratekeeper(1, print_delay_threshold=None)
