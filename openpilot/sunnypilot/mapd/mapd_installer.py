@@ -29,6 +29,13 @@ def update_installed_version(version: str, params: Params | None = None) -> None
   if params is None:
     params = Params()
 
+  previous_version = str(params.get("MapdVersion") or "")
+  # v1.13.1 tiles include tagged OSM nodes and JSON way metadata. v1.12.0
+  # expects the compact road-only schema, so discard only those incompatible
+  # source tiles once. The separate offline_stop_index directory is preserved.
+  if previous_version == "v1.13.1" and version == "v1.12.0":
+    params.put_bool("MapdCompactTileMigrationRequired", True, block=True)
+
   params.put("MapdVersion", version, block=True)
 
 

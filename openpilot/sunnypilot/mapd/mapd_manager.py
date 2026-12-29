@@ -111,6 +111,16 @@ def filter_nations_and_states(nations: list[str], states: list[str] | None = Non
 
 
 def update_osm_db() -> None:
+  if params.get_bool("MapdCompactTileMigrationRequired"):
+    # Commit the refresh request before deleting the old-format tile directory.
+    # Keep offline_stop_index intact: it is independently versioned.
+    params.put_bool("OsmDbUpdatesCheck", True, block=True)
+    path = f"{Paths.mapd_root()}/offline"
+    if os.path.exists(path):
+      shutil.rmtree(path, ignore_errors=True)
+    params.remove("MapdCompactTileMigrationRequired")
+    cloudlog.info("mapd: removed v1.13.1 extended tiles; requesting compact v1.12.0 maps")
+
   if params.get_bool("OsmDbUpdatesCheck"):
     cleanup_old_osm_data(get_files_for_cleanup())
     country = params.get("OsmLocationName", return_default=True)
