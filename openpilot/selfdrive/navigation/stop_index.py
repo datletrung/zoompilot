@@ -69,7 +69,8 @@ class StopIndex:
         connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
         try:
           version = connection.execute("SELECT stamp FROM meta").fetchone()
-          if version != (str(VERSION),):
+          version_number = str(version[0]).split(":", 1)[0] if version else ""
+          if version_number != str(VERSION):
             if database not in self._warned:
               self._warned.add(database)
               cloudlog.warning(
