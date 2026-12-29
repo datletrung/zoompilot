@@ -112,9 +112,11 @@ def filter_nations_and_states(nations: list[str], states: list[str] | None = Non
 
 def update_osm_db() -> None:
   migration_required = params.get_bool("MapdCompactTileMigrationRequired")
-  if migration_required:
-    # Queue the refresh before deleting extended v1.13.1 tiles. Keep the
-    # independent SQLite index directory intact.
+  migration_ready = migration_required and params.get_bool("IsOffroad")
+  if migration_ready:
+    # Compact-tile replacement is a file migration. Defer it until offroad;
+    # the compact schema can still read the legacy extended tiles meanwhile.
+    # Keep the independent SQLite index directory intact.
     params.put_bool("OsmDbUpdatesCheck", True, block=True)
     path = f"{Paths.mapd_root()}/offline"
     if os.path.exists(path):
@@ -126,7 +128,7 @@ def update_osm_db() -> None:
     state = params.get("OsmStateName", return_default=True)
     filtered_nations, filtered_states = filter_nations_and_states([country], [state])
     request_refresh_osm_location_data(filtered_nations, filtered_states)
-    if migration_required:
+    if migration_ready:
       # Clear only after the new compact-map download request is staged.
       params.remove("MapdCompactTileMigrationRequired")
       cloudlog.info("mapd: compact v1.12.0 map refresh requested; SQLite stop index preserved")
