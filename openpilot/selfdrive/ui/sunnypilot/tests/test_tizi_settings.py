@@ -45,7 +45,7 @@ def test_moved_switches_appear_once(params):
   # held on the alpha interface after the race failed here
   ({}, {"MazdaAlphaLong": 2}, False, True, True, "did not work"),
   # an older body: alpha long, the race untested
-  ({"platform": "MAZDA_CX5"}, {}, False, True, True, "not tested"),
+  ({"platform": "MAZDA_CX5_KE"}, {}, False, True, True, "not tested"),
   # a part the race fails on: alpha long by the teardown only
   ({"pcm": b'DENY-188K2-A'}, {}, False, True, False, None),
   # a stock older EPS, and another brand: no longitudinal
@@ -496,17 +496,36 @@ def test_curve_speed_follows_slow_for_curves(params, monkeypatch, has_long, visi
   ("toyota", True, False),
 ])
 def test_steer_by_angle_shows_on_a_mazda_angle_eps(params, monkeypatch, brand, plus, visible):
-  from opendbc.car.mazda.values import ANGLE_EPS_FW
+  from opendbc.car.mazda.values import V6_EPS_FW
   from opendbc.car.structs import car
   from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering import SteeringLayout
   from openpilot.selfdrive.ui.ui_state import ui_state
 
-  angle = sorted(ANGLE_EPS_FW)[0]
-  eps = angle if plus else angle.replace(b"+", b"-")
+  eps = V6_EPS_FW if plus else V6_EPS_FW.replace(b"+", b"-")
   monkeypatch.setattr(ui_state, "CP", car.CarParams.new_message(brand=brand, carFw=[{'ecu': 'eps', 'fwVersion': eps}]))
   layout = SteeringLayout()
   layout._update_state()
   assert layout._angle_mode_toggle.is_visible == visible
+
+
+def test_the_torque_settings_open_with_the_steer_by_angle_switch(params, monkeypatch):
+  # at once, not from the next car start: CarParams is the last start's
+  from opendbc.car.mazda.values import V6_EPS_FW
+  from opendbc.car.structs import car
+  from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering import SteeringLayout
+  from openpilot.selfdrive.ui.ui_state import ui_state
+
+  CP = car.CarParams.new_message(brand="mazda", steerControlType="angle", carFw=[{'ecu': 'eps', 'fwVersion': V6_EPS_FW}])
+  monkeypatch.setattr(ui_state, "CP", CP)
+  monkeypatch.setattr(ui_state, "started", False)
+  for key in ("EnforceTorqueControl", "NeuralNetworkLateralControl", "LateralJerkTorqueController"):
+    params.put_bool(key, False, block=True)
+  layout = SteeringLayout()
+  for angle in (True, False, True):
+    params.put_bool("MazdaEpsAngleMode", angle, block=True)
+    layout._update_state()
+    assert layout._torque_control_toggle.action_item.enabled is not angle
+    assert layout._nnlc_toggle.action_item.enabled is not angle
 
 
 @pytest.mark.parametrize("started", [False, True])
