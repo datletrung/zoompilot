@@ -21,8 +21,8 @@ from openpilot.common.spinner import Spinner
 from openpilot.common.version import is_prebuilt
 from openpilot.sunnypilot.mapd import MAPD_PATH, MAPD_BIN_DIR
 
-VERSION = "v1.13.1"
-URL = f"https://github.com/datletrung/mapd/releases/download/{VERSION}/mapd"
+VERSION = "v1.12.0"
+URL = f"https://github.com/pfeiferj/mapd/releases/download/{VERSION}/mapd"
 
 
 def update_installed_version(version: str, params: Params | None = None) -> None:

@@ -142,7 +142,6 @@ procs = [
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", and_(only_onroad, is_stock_model)),
   PythonProcess("navd", "openpilot.sunnypilot.navd.navd", navigation),  # upstream navd + Nav2Pilot waypoints and Mapbox token
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", map_navigation),
-  PythonProcess("stop_indexd", "openpilot.selfdrive.navigation.stop_index", only_offroad),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),

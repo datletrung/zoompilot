@@ -13,6 +13,11 @@ class FakeMemoryParams:
   def put(self, key, value, block=False):
     self.values[key] = json.loads(value)
 
+  def get(self, key):
+    if key not in self.values:
+      return None
+    return json.dumps(self.values[key]).encode()
+
   def remove(self, key):
     self.values.pop(key, None)
 
@@ -89,6 +94,7 @@ def test_mapsd_queues_stop_matching_without_blocking_the_main_loop():
   assert len(mapsd.stop_worker.snapshot["route"]) == 0
   assert mapsd.renderer_worker.snapshot is not None
   assert mapsd.renderer_worker.snapshot["gps_timestamp_ms"] == sm["gpsLocation"].unixTimestampMillis
+  assert mapsd.renderer_worker.snapshot["stop_overlay_features"] == []
   # Stop Params are not written synchronously by MapsD.update().
   assert mapsd.mem_params.values == {}
   mapsd.close()
@@ -118,3 +124,17 @@ def test_mapsd_rejects_gps_fixes_older_than_the_renderer_prediction_horizon():
 
   with patch("openpilot.selfdrive.navigation.mapsd.latest_gps_source", return_value="gpsLocation"):
     assert mapsd._get_gps(sm) is None
+
+
+def test_mapsd_reads_and_advances_published_overlay_markers():
+  mapsd = MapsD.__new__(MapsD)
+  mapsd.mem_params = FakeMemoryParams()
+  mapsd.mem_params.put("OsmStopFeatures", {
+    "timestamp": time.monotonic() - 0.2,
+    "features": [],
+    "overlay_features": [{"kind": "traffic_signals", "distance_m": 80.0}],
+  })
+
+  markers = mapsd._get_stop_overlay_features(10.0)
+  assert len(markers) == 1
+  assert markers[0]["distance_m"] == 78.0

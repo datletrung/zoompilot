@@ -97,7 +97,7 @@ class MapRenderWorker:
       try:
         if self._renderer is None:
           from openpilot.selfdrive.navigation.local_map_renderer import LocalMapRenderer
-          self._renderer = LocalMapRenderer(use_stop_index=True)
+          self._renderer = LocalMapRenderer()
           cloudlog.info(f"mapsd: renderer map directory: {self._renderer.map_root}")
 
         revision = snapshot["route_revision"]
@@ -129,6 +129,7 @@ class MapRenderWorker:
           speed_mps=snapshot["speed_mps"],
           gps_timestamp_ms=snapshot["gps_timestamp_ms"],
           route_tracker=None, position_state=position_state,
+          stop_overlay_features=snapshot.get("stop_overlay_features", ()),
         )
         if valid and image is not None:
           image = np.asarray(image)
@@ -253,14 +254,18 @@ class StopFeatureWorker:
         cloudlog.exception("mapsd.stop_renderer_close_failed")
     self._renderer = None
 
-  def _publish(self, epoch, features, target):
+  def _publish(self, epoch, features, overlay_features, target):
     with self._condition:
       if self._closed or epoch != self._epoch:
         return
       published_at = time.monotonic()
       self.mem_params.put(
         "OsmStopFeatures",
-        json.dumps({"timestamp": published_at, "features": features}).encode(),
+        json.dumps({
+          "timestamp": published_at,
+          "features": features,
+          "overlay_features": overlay_features,
+        }).encode(),
         block=True,
       )
       if target is not None and target.get("valid", False):
@@ -302,7 +307,7 @@ class StopFeatureWorker:
           snapshot["speed_mps"], snapshot["gps_timestamp_ms"],
           prediction_lead_seconds=0.0,
         )
-        features = self._renderer.get_upcoming_stop_features(
+        features, overlay_features = self._renderer.get_stop_feature_data(
           stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
           max_distance_m=250.0, route=snapshot["route"],
         )
@@ -311,6 +316,9 @@ class StopFeatureWorker:
         query_elapsed = max(0.0, features_ready_at - query_started)
         features = _advance_stop_feature_distances(
           features, stop_pose["speed_mps"], query_elapsed,
+        )
+        overlay_features = _advance_stop_feature_distances(
+          overlay_features, stop_pose["speed_mps"], query_elapsed,
         )
         target = self._renderer.get_stop_line_distance(
           stop_pose["longitude"], stop_pose["latitude"], stop_pose["bearing"],
@@ -328,7 +336,7 @@ class StopFeatureWorker:
           except (TypeError, ValueError, OverflowError):
             pass
 
-        self._publish(epoch, features, target)
+        self._publish(epoch, features, overlay_features, target)
         finished_at = time.monotonic()
         duration = max(0.0, finished_at - query_started)
         self._query_durations.append(duration)
@@ -518,6 +526,23 @@ class MapsD:
       # GPS services may not have published their first message yet.
       return unavailable(f"GPS validation raised {type(e).__name__}: {e}")
 
+  def _get_stop_overlay_features(self, speed_mps):
+    """Read already-computed signal markers; never query SQLite from rendering."""
+    raw = self.mem_params.get("OsmStopFeatures")
+    if not raw:
+      return []
+    try:
+      payload = json.loads(raw)
+      age = time.monotonic() - float(payload.get("timestamp", 0.0))
+      if age < 0.0 or age > 1.5:
+        return []
+      markers = payload.get("overlay_features", [])
+      if not isinstance(markers, list):
+        return []
+      return _advance_stop_feature_distances(markers, speed_mps, age)
+    except (TypeError, ValueError, AttributeError):
+      return []
+
   def update(self, sm) -> tuple[np.ndarray, int]:
     """Queue stop-feature matching and map rendering without blocking on either."""
 
@@ -564,6 +589,7 @@ class MapsD:
       "speed_mps": speed_mps, "gps_timestamp_ms": gps_timestamp_ms,
       "log_mono_time": log_mono_time, "route": self.route.copy(),
       "route_revision": self.route_revision,
+      "stop_overlay_features": self._get_stop_overlay_features(speed_mps),
     })
 
     return self.renderer_worker.get_frame()

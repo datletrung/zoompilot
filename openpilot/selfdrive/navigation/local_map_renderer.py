@@ -1,10 +1,9 @@
-import json
 import logging
 import math
 import os
 import threading
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, deque
 from functools import lru_cache
 from pathlib import Path
 
@@ -17,7 +16,6 @@ from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.stop_index import StopIndex
 from openpilot.selfdrive.navigation.stop_path import (
   StopTargetTracker,
-  annotate_road_topology,
   project_stop_features_on_roads,
 )
 
@@ -114,8 +112,6 @@ MAX_ROAD_WIDTH_SCALE = 0.45
 MAX_ROAD_DISTANCE = 100.0
 
 TILE_CACHE_SIZE = 16
-STOP_FEATURE_CACHE_SIZE = 128
-ROAD_FEATURE_CACHE_SIZE = 8  # only the current area is needed; road ways are much larger than stop features
 
 BACKGROUND = 14
 CASING_COLOR = 255
@@ -674,11 +670,6 @@ class LocalMapRenderer:
     self.stop_index = StopIndex(self.map_root) if use_stop_index else None
 
     self.cache = OrderedDict()
-    # Stop-feature lookups have a different access pattern from road raster
-    # builds. Keep their cache independent so background LOD rebuilds cannot
-    # evict nearby signals/stop lines every time they load a wider tile window.
-    self._stop_feature_cache = OrderedDict()
-    self._road_feature_cache = OrderedDict()
     self._stop_target_tracker = StopTargetTracker()
     self._stop_overlay_fades = {}
     self._stop_overlay_fade_time = time.monotonic()
@@ -777,51 +768,23 @@ class LocalMapRenderer:
     key = (south, west)
 
     with self._tile_lock:
-      if key in self.cache and key in self._stop_feature_cache and key in self._road_feature_cache:
+      if key in self.cache:
         self.cache.move_to_end(key)
-        self._stop_feature_cache.move_to_end(key)
-        self._road_feature_cache.move_to_end(key)
         return self.cache[key]
-
-      # The road-tile LRU and stop-feature LRU are intentionally independent.
-      # A road tile can still be cached after its stop features have been
-      # evicted; in that case reload the tile so the feature cache is restored.
 
       path = self._tile_path(south, west)
       if not path.is_file():
         return None
 
       try:
-        data = path.read_bytes()
-        offline = self.schema.Offline.from_bytes_packed(data)
+        # Compact v1.12.0 tiles contain only ways and their coordinates.
+        # Never scan tagged nodes or parse per-way JSON in the render path.
+        offline = self.schema.Offline.from_bytes_packed(path.read_bytes())
         records = []
-        stop_features = []
-        road_features = []
-
-        # Way.nodes contains Coordinates (latitude/longitude), not MapNode
-        # objects. Recover IDs for tagged nodes from Offline.nodes by position.
-        # Preserve all OSM node IDs at each coordinate. A single-value dict
-        # silently drops way membership when nodes share a rounded location.
-        node_ids_by_coordinate = defaultdict(list)
-        for node in offline.nodes:
-          node_ids_by_coordinate[(
-            round(float(node.longitude), 7),
-            round(float(node.latitude), 7),
-          )].append(int(node.id))
 
         for way in offline.ways:
           if len(way.nodes) < 2:
             continue
-
-          metadata_text = str(way.metadata) if way.metadata else ""
-          tags = {}
-          if metadata_text:
-            try:
-              metadata = json.loads(metadata_text)
-              tags = metadata.get("tags", {})
-            except (TypeError, ValueError, AttributeError):
-              tags = {}
-
           coordinates = np.asarray(
             [(node.longitude, node.latitude) for node in way.nodes],
             dtype=np.float64,
@@ -836,116 +799,25 @@ class LocalMapRenderer:
           ):
             continue
 
-          if tags.get("road_marking") == "stop_line":
-            line_coordinates = coordinates.tolist()
-            stop_features.append({
-              "kind": "stop_line",
-              "id": int(way.id),
-              "longitude": float(np.mean(coordinates[:, 0])),
-              "latitude": float(np.mean(coordinates[:, 1])),
-              "tags": tags,
-              "coordinates": line_coordinates,
-            })
-
-          highway = tags.get("highway")
-
-          # Keep stop-path geometry separate from visual rendering.
-          if highway and highway not in {
-            "footway", "path", "cycleway", "steps", "pedestrian",
-            "bridleway", "construction", "proposed", "platform",
-          }:
-            road_features.append({
-              "id": int(way.id),
-              "highway": highway,
-              "node_ids": [
-                node_ids_by_coordinate.get((
-                  round(float(node.longitude), 7),
-                  round(float(node.latitude), 7),
-                ), [])
-                for node in way.nodes
-              ],
-              "tags": tags,
-              "coordinates": coordinates.tolist(),
-              "bbox": (*coordinates.min(axis=0).tolist(), *coordinates.max(axis=0).tolist()),
-            })
-
-          # Only rasterize actual drivable roads.
-          if highway not in {
-            "motorway", "motorway_link",
-            "trunk", "trunk_link",
-            "primary", "primary_link",
-            "secondary", "secondary_link",
-            "tertiary", "tertiary_link",
-            "unclassified", "residential",
-            "living_street", "service",
-            "road",
-          }:
-            continue
-
           mercator_points = _mercator(coordinates)
           if not np.isfinite(mercator_points).all():
             continue
-
           road_class = _road_metadata(way)
-
           quantized = np.rint(
             mercator_points * EARTH_CIRCUMFERENCE
           ).astype(np.int64)
-
           geometry_key = min(
             quantized.tobytes(),
             quantized[::-1].tobytes(),
           )
-
           latitude = float(np.mean(coordinates[:, 1]))
-
-          lod_medium = _simplify_mercator(
-            mercator_points, 3.0, latitude
-          )
-          lod_far = _simplify_mercator(
-            mercator_points, 8.0, latitude
-          )
-
+          lod_medium = _simplify_mercator(mercator_points, 3.0, latitude)
+          lod_far = _simplify_mercator(mercator_points, 8.0, latitude)
           records.append((
-            mercator_points,
-            lod_medium,
-            lod_far,
-            road_class,
-            geometry_key,
+            mercator_points, lod_medium, lod_far, road_class, geometry_key,
           ))
 
-        for node in offline.nodes:
-          try:
-            tags = json.loads(str(node.tags)) if node.tags else {}
-          except (TypeError, ValueError):
-            continue
-          kind = tags.get("highway")
-          if kind not in ("traffic_signals", "stop", "give_way", "crossing"):
-            if tags.get("railway") != "level_crossing":
-              continue
-            kind = "level_crossing"
-          node_longitude = float(node.longitude)
-          node_latitude = float(node.latitude)
-          stop_features.append({
-            "kind": kind,
-            "id": int(node.id),
-            "longitude": node_longitude,
-            "latitude": node_latitude,
-            "tags": tags,
-            "coordinates": [(node_longitude, node_latitude)],
-          })
-
-        annotate_road_topology(road_features, stop_features)
         tile = self._tile_from_records(records)
-        self._stop_feature_cache[key] = stop_features
-        self._stop_feature_cache.move_to_end(key)
-        while len(self._stop_feature_cache) > STOP_FEATURE_CACHE_SIZE:
-          self._stop_feature_cache.popitem(last=False)
-        self._road_feature_cache[key] = road_features
-        self._road_feature_cache.move_to_end(key)
-        while len(self._road_feature_cache) > ROAD_FEATURE_CACHE_SIZE:
-          self._road_feature_cache.popitem(last=False)
-
       except Exception as exc:
         raise RuntimeError(f"Failed to decode map tile {path}: {exc}") from exc
 
@@ -955,105 +827,29 @@ class LocalMapRenderer:
         self.cache.popitem(last=False)
       return tile
 
-  def _load_stop_query_data(self, longitude, latitude, max_distance_m,
-                            include_source_tiles=False):
-    """Load stop features and road topology from the index or tile cache.
+  def _load_stop_query_data(self, longitude, latitude, max_distance_m):
+    """Read stop controls and approach roads only from the SQLite index."""
+    if self.stop_index is None:
+      return [], []
+    tiles = [
+      self._tile_path(south, west)
+      for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)
+    ]
+    return self.stop_index._load(tiles, longitude, latitude, max_distance_m)
 
-    Visual overlays can request source tiles even when their prebuilt index
-    is current, so an index-generation omission cannot hide an OSM marker.
-    """
-    if self.stop_index is not None:
-      tiles = [
-        self._tile_path(south, west)
-        for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)
-      ]
-      indexed_roads, indexed_features = self.stop_index._load(
-        tiles, longitude, latitude, max_distance_m,
-      )
-      road_by_id = {road.get("id"): road for road in indexed_roads}
-      feature_by_key = {
-        (feature.get("kind"), feature.get("id")): feature
-        for feature in indexed_features
-      }
-
-      # A missing/stale prebuilt index must never make the map look as if
-      # OSM has no traffic lights. Decode only the affected source tiles; the
-      # renderer's tile cache keeps this fallback from repeating the work.
-      source_tiles = (
-        tiles if include_source_tiles
-        else getattr(self.stop_index, "_missing_sources", ())
-      )
-      for source in source_tiles:
-        try:
-          south, west = (float(value) for value in source.name.split("_")[:2])
-        except (TypeError, ValueError):
-          continue
-        self._load_tile(south, west)
-        key = (round(south, 6), round(west, 6))
-        with self._tile_lock:
-          source_roads = tuple(self._road_feature_cache.get(key, ()))
-          source_features = tuple(self._stop_feature_cache.get(key, ()))
-        for road in source_roads:
-          road_by_id.setdefault(road.get("id"), road)
-        for feature in source_features:
-          feature_by_key.setdefault((feature.get("kind"), feature.get("id")), feature)
-
-      roads = list(road_by_id.values())
-      features = list(feature_by_key.values())
-      annotate_road_topology(roads, features)
-      return roads, features
-
-    stop_features = []
-    road_features = []
-    for south, west in self._window_tile_indices(longitude, latitude, max_distance_m):
-      self._load_tile(south, west)
-      key = (round(south, 6), round(west, 6))
-      with self._tile_lock:
-        features = tuple(self._stop_feature_cache.get(key, ()))
-        roads = tuple(self._road_feature_cache.get(key, ()))
-        if key in self._stop_feature_cache:
-          self._stop_feature_cache.move_to_end(key)
-        if key in self._road_feature_cache:
-          self._road_feature_cache.move_to_end(key)
-      stop_features.extend(features)
-      road_features.extend(roads)
-    annotate_road_topology(road_features, stop_features)
-    return road_features, stop_features
-
-  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
-                                 route=None):
-    """Return controls associated with the current incoming road approach."""
+  def get_stop_feature_data(self, longitude, latitude, bearing, max_distance_m=250.0,
+                            route=None):
+    """Return planner matches and display markers from one SQLite lookup."""
     longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
     max_distance_m = max(0.0, float(max_distance_m))
-    roads, stop_features = self._load_stop_query_data(longitude, latitude, max_distance_m)
-    road_matches = project_stop_features_on_roads(
-      roads, stop_features, longitude, latitude, bearing,
-      max_distance_m=max_distance_m, route=route,
-    )
-    return road_matches if road_matches is not None else []
-
-  def get_stop_feature_overlay(self, longitude, latitude, bearing, max_distance_m=250.0,
-                               route=None):
-    """Return forward traffic lights for map display, including unassociated lights.
-
-    Only associated features are sent to map-assisted stopping. Unassociated
-    signals remain visible as dim markers so map-data gaps can be diagnosed.
-    """
-    longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
-    max_distance_m = max(0.0, float(max_distance_m))
-    # Draw from the original OSM tile data, not solely the prebuilt stop
-    # index. This guarantees map visibility even if a current index omitted
-    # a tagged node; braking eligibility still comes from road association.
-    roads, features = self._load_stop_query_data(
-      longitude, latitude, max_distance_m, include_source_tiles=True,
-    )
+    roads, features = self._load_stop_query_data(longitude, latitude, max_distance_m)
     matches = project_stop_features_on_roads(
       roads, features, longitude, latitude, bearing,
       max_distance_m=max_distance_m, route=route,
-    )
+    ) or []
     matched = {
       (feature.get("kind"), feature.get("id")): feature
-      for feature in (matches or ())
+      for feature in matches
     }
 
     angle = math.radians(bearing)
@@ -1070,6 +866,7 @@ class LocalMapRenderer:
         )
       except (KeyError, TypeError, ValueError, OverflowError):
         continue
+
       forward = float(east * sin_b + north * cos_b)
       lateral = float(east * cos_b - north * sin_b)
       heading_error = abs(math.degrees(math.atan2(lateral, max(forward, 1e-3))))
@@ -1099,7 +896,21 @@ class LocalMapRenderer:
         })
       markers.append(marker)
 
-    return sorted(markers, key=lambda item: item["distance_m"])
+    return matches, sorted(markers, key=lambda item: item["distance_m"])
+
+  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
+                                 route=None):
+    matches, _ = self.get_stop_feature_data(
+      longitude, latitude, bearing, max_distance_m=max_distance_m, route=route,
+    )
+    return matches
+
+  def get_stop_feature_overlay(self, longitude, latitude, bearing, max_distance_m=250.0,
+                               route=None):
+    _, markers = self.get_stop_feature_data(
+      longitude, latitude, bearing, max_distance_m=max_distance_m, route=route,
+    )
+    return markers
 
   def _update_stop_overlay_fades(self, features, now=None):
     """Keep recently visible signals briefly so their markers can fade out."""
@@ -2106,6 +1917,7 @@ class LocalMapRenderer:
     gps_timestamp_ms=None,
     route_tracker=None,
     position_state=None,
+    stop_overlay_features=None,
   ):
     """Render the map around a latency-corrected GPS position.
 
@@ -2213,23 +2025,15 @@ class LocalMapRenderer:
         _draw_polyline(image, route_pixels, ROUTE_CASING_COLOR, route_casing_width)
         _draw_polyline(image, route_pixels, ROUTE_COLOR, route_width)
 
-    stop_marker_count = 0
-    if self.stop_index is not None:
-      try:
-        stop_markers = self.get_stop_feature_overlay(
-          predicted_longitude, predicted_latitude, render_bearing,
-          max_distance_m=250.0, route=route,
-        )
-      except Exception:
-        logging.exception("mapsd renderer: traffic-signal overlay failed")
-        stop_markers = []
-
-      faded_stop_markers = self._update_stop_overlay_fades(stop_markers)
-      self._draw_stop_feature_overlay(
-        image, faded_stop_markers, predicted_longitude, predicted_latitude,
-        render_bearing, camera, zoom,
-      )
-      stop_marker_count = len(stop_markers)
+    # Markers are produced by StopFeatureWorker from SQLite. Rendering only
+    # projects and draws the latest published values; it performs no DB lookup.
+    stop_markers = list(stop_overlay_features or ())
+    faded_stop_markers = self._update_stop_overlay_fades(stop_markers)
+    self._draw_stop_feature_overlay(
+      image, faded_stop_markers, predicted_longitude, predicted_latitude,
+      render_bearing, camera, zoom,
+    )
+    stop_marker_count = len(stop_markers)
 
     _draw_vehicle(image)
     route_draw_ms = (time.perf_counter() - stage_start) * 1000.0
