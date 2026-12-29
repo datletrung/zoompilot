@@ -25,15 +25,17 @@ VERSION = "v1.12.0"
 URL = f"https://github.com/pfeiferj/mapd/releases/download/{VERSION}/mapd"
 
 
-def update_installed_version(version: str, params: Params | None = None) -> None:
+def update_installed_version(version: str, params: Params | None = None,
+                              migrate_legacy_tiles: bool = False) -> None:
   if params is None:
     params = Params()
 
   previous_version = str(params.get("MapdVersion") or "")
-  # v1.13.1 tiles include tagged OSM nodes and JSON way metadata. v1.12.0
-  # expects the compact road-only schema, so discard only those incompatible
-  # source tiles once. The separate offline_stop_index directory is preserved.
-  if previous_version == "v1.13.1" and version == "v1.12.0":
+  # Request migration only after the v1.12.0 binary has actually been installed
+  # (or confirmed as the prebuilt binary). A manager startup/version display
+  # must never delete map files when a binary download failed.
+  if (migrate_legacy_tiles and previous_version == "v1.13.1"
+      and version == "v1.12.0"):
     params.put_bool("MapdCompactTileMigrationRequired", True, block=True)
 
   params.put("MapdVersion", version, block=True)
@@ -50,7 +52,7 @@ class MapdInstallManager:
       logging.getLogger("mapd").error("mapd download failed; installed version was not changed")
       return False
 
-    update_installed_version(VERSION, self._params)
+    update_installed_version(VERSION, self._params, migrate_legacy_tiles=True)
     return True
 
   def check_and_download(self) -> bool:
@@ -169,7 +171,7 @@ if __name__ == "__main__":
   if is_prebuilt():
     debug_msg = f"[DEBUG] This is prebuilt, no mapd install required. VERSION: [{VERSION}], Param [{install_manager.get_installed_version()}]"
     spinner.update(debug_msg)
-    update_installed_version(VERSION)
+    update_installed_version(VERSION, migrate_legacy_tiles=True)
   else:
     spinner.update(f"Checking if mapd is installed and valid. Prebuilt [{is_prebuilt()}]")
     install_manager.non_prebuilt_install()

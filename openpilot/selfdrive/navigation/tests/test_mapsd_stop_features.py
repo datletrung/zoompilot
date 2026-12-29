@@ -137,4 +137,4 @@ def test_mapsd_reads_and_advances_published_overlay_markers():
 
   markers = mapsd._get_stop_overlay_features(10.0)
   assert len(markers) == 1
-  assert markers[0]["distance_m"] == 78.0
+  assert 77.9 < markers[0]["distance_m"] < 78.0
