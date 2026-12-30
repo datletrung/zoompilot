@@ -50,10 +50,6 @@ class MapRenderWorker:
     # Replace pending work with the newest state; never accumulate old frames.
     with self._condition:
       if not self._closed:
-        if not self._gps_active:
-          self.mem_params.put("OsmStopMapStatus", json.dumps({
-            "state": "loading_osm", "timestamp": time.monotonic(),
-          }).encode(), block=True)
         self._gps_active = True
         self._pending = (self._epoch, snapshot)
         self._condition.notify()
@@ -233,6 +229,10 @@ class StopFeatureWorker:
     # Latest-only queue: slow processing never creates a backlog of old GPS poses.
     with self._condition:
       if not self._closed:
+        if not self._gps_active:
+          self.mem_params.put("OsmStopMapStatus", json.dumps({
+            "state": "loading_osm", "timestamp": time.monotonic(),
+          }).encode(), block=True)
         self._gps_active = True
         self._pending = (self._epoch, snapshot)
         self._condition.notify()
