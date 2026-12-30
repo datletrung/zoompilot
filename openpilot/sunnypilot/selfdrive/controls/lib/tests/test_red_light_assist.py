@@ -327,16 +327,33 @@ class TestMapStopReleaseAndBraking:
     result = rla.update(model, 20.0, -0.8, False, False, map_stop_target=signal())
     assert result == min(-0.8, rla.a_out)
 
-  def test_map_braking_releases_when_current_model_no_longer_predicts_the_stop(self):
+  def test_map_braking_is_held_for_half_a_second_after_stop_intent_dropout(self):
     rla = RedLightAssist()
     model = make_model(decel=1.2)
     run_frames(rla, model, 1, target=signal())
     assert rla.a_out < 0.0
 
-    result = rla.update(make_model(), 20.0, 0.0, False, False, map_stop_target=signal())
+    no_intent = make_model()
+    for _ in range(9):
+      result = rla.update(no_intent, 20.0, 0.0, False, False, map_stop_target=signal())
+      assert rla.active
+      assert result < 0.0
+
+    result = rla.update(no_intent, 20.0, 0.0, False, False, map_stop_target=signal())
     assert result == 0.0
     assert not rla.active
     assert rla.a_out == 0.0
+
+  def test_stop_intent_returning_during_debounce_keeps_assist_latched(self):
+    rla = RedLightAssist()
+    slowing = make_model(decel=1.2)
+    run_frames(rla, slowing, 1, target=signal())
+
+    rla.update(make_model(), 20.0, 0.0, False, False, map_stop_target=signal())
+    assert rla.active
+    rla.update(slowing, 20.0, 0.0, False, False, map_stop_target=signal())
+    assert rla.active
+    assert rla.disengage_timer == 0.0
 
   def test_completed_stop_target_does_not_keep_map_braking_active(self):
     rla = RedLightAssist()
