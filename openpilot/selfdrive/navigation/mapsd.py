@@ -259,9 +259,14 @@ class StopFeatureWorker:
       if self._closed or epoch != self._epoch:
         return
       published_at = time.monotonic()
-      self.mem_params.put("OsmStopMapStatus", json.dumps({
-        "state": "ready", "timestamp": published_at,
-      }).encode(), block=True)
+      try:
+        current_status = json.loads(self.mem_params.get("OsmStopMapStatus") or b"{}")
+      except (TypeError, ValueError):
+        current_status = {}
+      if current_status.get("state") != "ready":
+        self.mem_params.put("OsmStopMapStatus", json.dumps({
+          "state": "ready", "timestamp": published_at,
+        }).encode(), block=True)
       self.mem_params.put(
         "OsmStopFeatures",
         json.dumps({
