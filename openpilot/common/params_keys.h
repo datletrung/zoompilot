@@ -149,6 +149,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
     {"OsmStopFeatures", {CLEAR_ON_MANAGER_START | DONT_LOG, BYTES}},
     {"OsmStopLineDistance", {CLEAR_ON_MANAGER_START | DONT_LOG, BYTES}},
+    {"OsmStopMapStatus", {CLEAR_ON_MANAGER_START | DONT_LOG, BYTES}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_Pairing", {CLEAR_ON_MANAGER_START, JSON}},
