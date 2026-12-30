@@ -69,6 +69,17 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("NavigationEnabled")
 
+def map_navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
+  """Run mapsd for navigation or whenever map-assisted red-light stopping is selected."""
+  try:
+    rla_mode = int(params.get("RedLightAssistMode", return_default=True) or 0)
+  except (TypeError, ValueError):
+    rla_mode = 0
+  return started and (
+    params.get_bool("NavigationEnabled")
+    or (CP.openpilotLongitudinalControl and rla_mode in (2, 3))
+  )
+
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
@@ -130,7 +141,7 @@ procs = [
 
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", and_(only_onroad, is_stock_model)),
   PythonProcess("navd", "openpilot.sunnypilot.navd.navd", navigation),  # upstream navd + Nav2Pilot waypoints and Mapbox token
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", map_navigation),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),

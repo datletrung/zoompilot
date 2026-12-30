@@ -5,7 +5,10 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import json
 import math
+import platform
+import time
 
 import numpy as np
 
@@ -13,6 +16,7 @@ from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from opendbc.car.interfaces import ACCEL_MAX
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
@@ -33,6 +37,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.radar_stop import RadarStopBonu
 from openpilot.sunnypilot.selfdrive.controls.lib.roll_in import RollIn
 from openpilot.sunnypilot.selfdrive.controls.lib.stock_gap import StockGap
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_hold import StopHold
+from openpilot.sunnypilot.selfdrive.controls.lib.red_light_assist import (
+  MAP_STOP_MIN_SPEED_MPS, MAP_STOP_LINE_BUFFER, MAP_TRAFFIC_SIGNAL_BUFFER,
+  MODEL_SLOWING_MIN_DECEL, RedLightAssist,
+)
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
@@ -87,6 +95,11 @@ class LongitudinalPlannerSP:
     self.a_cruise_prev = 0.
     self.v_ego = 0.
     self.stop_hold = StopHold()
+    self.red_light_assist = RedLightAssist(dt=DT_MDL)
+    self._stop_sample_speed = 0.0
+    self.red_light_assist_active = False
+    self.params = Params()
+    self.mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else self.params
 
   def _sla_owner(self, icbm: bool):
     # the machine exists only on pcm openpilot-long cars, where it owns SLA while ICBM is passive
@@ -210,6 +223,100 @@ class LongitudinalPlannerSP:
     return self.roll_in.update(self.v_ego, sm['radarState'].leadOne, self.radar_stop.agreed[0], float(self.radar_stop.bonus[0]),
                                sm['modelV2'], a_e2e, should_stop_model, float(a_mpc))
 
+  def _get_osm_stop_features(self) -> list[dict]:
+    """Read the fresh, mapsd-published OSM features from shared memory params."""
+    raw = self.mem_params.get("OsmStopFeatures")
+    if not raw:
+      return []
+    try:
+      payload = json.loads(raw)
+      age = time.monotonic() - float(payload.get("timestamp", 0.0))
+      if age < 0.0 or age > 1.5:
+        return []
+      features = payload.get("features", [])
+      if not isinstance(features, list):
+        return []
+      # Advance a re-read sample by the distance driven since it was published.
+      travelled = self._stop_sample_speed * age
+      return [{**f, "distance_m": float(f["distance_m"]) - travelled} for f in features]
+    except (TypeError, ValueError, KeyError, AttributeError):
+      return []
+
+  def _get_osm_stop_target(self) -> dict | None:
+    """Read mapsd's fresh selected stop-line/signal target from shared memory."""
+    raw = self.mem_params.get("OsmStopLineDistance")
+    if not raw:
+      return None
+    try:
+      payload = json.loads(raw)
+      age = time.monotonic() - float(payload.get("timestamp", 0.0))
+      if age < 0.0 or age > 1.5 or not payload.get("valid", False):
+        return None
+      if payload.get("state") not in ("approaching", "at_line"):
+        return None
+      if payload.get("target_kind") not in ("stop_line", "traffic_signals"):
+        return None
+
+      distance = float(payload.get("distance_m")) - self._stop_sample_speed * age
+      payload["distance_m"] = distance
+      lateral = abs(float(payload.get("lateral_m", 0.0)))
+      if (not np.isfinite(distance) or not np.isfinite(lateral)
+          or not (0.0 < distance <= 250.0) or lateral > 12.0):
+        return None
+      return payload
+    except (TypeError, ValueError, AttributeError):
+      return None
+
+  def apply_red_light_assist(self, sm: messaging.SubMaster, a_e2e: float, v_ego: float,
+                             reset_state: bool) -> float:
+    """Apply the map-only stop assist when enabled."""
+    if not self.openpilot_longitudinal or not self.params.get_bool("RedLightAssist"):
+      self.red_light_assist.reset()
+      self.red_light_assist_active = False
+      return a_e2e
+
+    self._stop_sample_speed = max(0.0, v_ego) if np.isfinite(v_ego) else 0.0
+    map_features = self._get_osm_stop_features()
+    map_stop_target = self._get_osm_stop_target()
+
+    def get_float_param(key, default, minimum, maximum):
+      try:
+        value = float(self.params.get(key, return_default=True))
+        if not math.isfinite(value):
+          return default
+        return float(np.clip(value, minimum, maximum))
+      except (TypeError, ValueError, OverflowError):
+        return default
+
+    min_model_decel = get_float_param(
+      "RedLightAssistMinDecel", MODEL_SLOWING_MIN_DECEL, 0.2, 2.5,
+    )
+    min_speed = get_float_param(
+      "RedLightAssistMinSpeed", MAP_STOP_MIN_SPEED_MPS, 3.0, 12.0,
+    )
+    stop_line_buffer = get_float_param(
+      "RedLightAssistStopLineBuffer", MAP_STOP_LINE_BUFFER, 0.0, 30.0,
+    )
+    traffic_signal_buffer = get_float_param(
+      "RedLightAssistTrafficLightBuffer", MAP_TRAFFIC_SIGNAL_BUFFER, 0.0, 30.0,
+    )
+
+    leads = [x for x in (sm['radarState'].leadOne, sm['radarState'].leadTwo) if x.present]
+    lead = bool(leads)
+    lead_distance = min((x.dRel for x in leads), default=None)
+    assisted_accel = self.red_light_assist.update(
+      sm['modelV2'], v_ego, a_e2e, lead, reset_state,
+      map_features=map_features,
+      map_stop_target=map_stop_target,
+      lead_distance=lead_distance,
+      min_model_decel=min_model_decel,
+      min_speed=min_speed,
+      stop_line_buffer=stop_line_buffer,
+      traffic_signal_buffer=traffic_signal_buffer,
+    )
+    self.red_light_assist_active = self.red_light_assist.is_assisting(a_e2e, assisted_accel)
+    return assisted_accel
+
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
     scc_curves = self.scc.vision.enabled and self.openpilot_longitudinal
@@ -245,6 +352,7 @@ class LongitudinalPlannerSP:
     longitudinalPlanSP.vTarget = float(self.output_v_target)
     longitudinalPlanSP.aTarget = float(self.output_a_target)
     longitudinalPlanSP.events = self.events_sp.to_msg()
+    longitudinalPlanSP.redLightAssistActive = self.red_light_assist_active
 
     # Smart Cruise Control
     smartCruiseControl = longitudinalPlanSP.smartCruiseControl
@@ -294,7 +402,6 @@ class LongitudinalPlannerSP:
     self.e2e_set_speed.fill(zoompilot.e2eSetSpeed)
     # zoompilot's vision planner only; 0 tells the ICBM servo there is no lookahead
     zoompilot.sccVAheadMin = float(getattr(self.scc.vision, 'v_ahead_min', 0.))
-
     zoompilot.stockGapTFollow = float(self.stock_gap.t_follow or 0.)
     zoompilot.stockGapRoom = float(self.stock_gap.room)
     zoompilot.radarStopRoom = float(self.radar_stop.bonus[0])

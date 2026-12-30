@@ -105,6 +105,46 @@ class TestSpeedLimitSourceFold(OpenpilotTestCase):
       assert params.get("SpeedLimitPolicy") == kept
 
 
+
+class TestMapOnlyRedLightAssistMigration(OpenpilotTestCase):
+  """Prior model/map modes collapse into the map-only assist exactly once."""
+
+  @pytest.mark.parametrize("old_mode", [1, 2, 3])
+  def test_any_previous_enabled_mode_becomes_map_stop(self, old_mode):
+    params = Params()
+    params.put_bool("RedLightAssistModeMigrated", True, block=True)
+    params.put("RedLightAssistMode", old_mode, block=True)
+    params.put_bool("RedLightAssist", False, block=True)
+    run_migration_zp(params)
+    assert params.get_bool("RedLightAssist")
+    assert params.get_bool("RedLightAssistMapOnlyMigrated")
+
+  def test_previous_off_mode_stays_off_even_if_legacy_toggle_is_stale(self):
+    params = Params()
+    params.put_bool("RedLightAssistModeMigrated", True, block=True)
+    params.put("RedLightAssistMode", 0, block=True)
+    params.put_bool("RedLightAssist", True, block=True)
+    run_migration_zp(params)
+    assert not params.get_bool("RedLightAssist")
+
+  def test_legacy_enabled_toggle_becomes_map_stop(self):
+    params = Params()
+    params.put_bool("RedLightAssist", True, block=True)
+    run_migration_zp(params)
+    assert params.get_bool("RedLightAssist")
+    assert params.get_bool("RedLightAssistMapOnlyMigrated")
+
+  def test_migration_runs_once_and_preserves_the_drivers_later_choice(self):
+    params = Params()
+    params.put_bool("RedLightAssistMapOnlyMigrated", True, block=True)
+    params.put_bool("RedLightAssist", False, block=True)
+    params.put_bool("RedLightAssistModeMigrated", True, block=True)
+    params.put("RedLightAssistMode", 3, block=True)
+    run_migration_zp(params)
+    assert not params.get_bool("RedLightAssist")
+
+
+
 class TestSunnypilotTrainingSeed(OpenpilotTestCase):
   """hardwared blocks onroad until sunnypilot's guide is done: only a new install may see it."""
 

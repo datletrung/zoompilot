@@ -13,6 +13,11 @@ import numpy as np
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.navigation.renderer import SIZE
+from openpilot.selfdrive.navigation.stop_index import StopIndex
+from openpilot.selfdrive.navigation.stop_path import (
+  StopTargetTracker,
+  project_stop_features_on_roads,
+)
 
 EARTH_CIRCUMFERENCE = 40075016.68557849
 
@@ -26,11 +31,11 @@ EGO = (SIZE // 2, int(round(SIZE * 0.75)))
 # so moving EGO does not change the forward/lateral aspect of the map.
 EGO_REFERENCE_Y = int(round(SIZE * 290.0 / 512.0))
 
-MAX_FORWARD_METERS = 1000.0
+MAX_FORWARD_METERS = 550.0
 FORWARD_EDGE_CUSHION_METERS = 0.0
 MAX_REAR_METERS = 0.0
-MAX_SIDE_METERS = 500.0
-SCREEN_CUSHION_PIXELS = 28.0
+MAX_SIDE_METERS = 200.0
+SCREEN_CUSHION_PIXELS = 12.0
 
 # Camera pitch: 90 degrees = straight down; 0 degrees = horizontal.
 CAMERA_PITCH_LOW_SPEED_DEGREES = 72.0
@@ -49,10 +54,6 @@ ZOOM_SLOW_SPEED_MPS = 2.0
 ZOOM_FAST_SPEED_MPS = 17.0
 ZOOM_IN_SMOOTHING_SECONDS = 2.0
 ZOOM_OUT_SMOOTHING_SECONDS = 1.7
-# The fine (1 m/px) layer is used for the nearest band while zoomed in.
-ZOOM_FINE_LAYER_ON = 1.45
-ZOOM_FINE_LAYER_OFF = 1.25
-
 # Route-aware camera anticipation. The renderer derives bends from the supplied
 # route geometry; no route-planner maneuver metadata is required.
 # As soon as a bend is within TURN_ANTICIPATION_DISTANCE_M the camera snaps
@@ -72,6 +73,8 @@ HORIZON_Y_RATIO = 0.08
 GPS_NEW_FIX_THRESHOLD_METERS = 0.15
 GPS_STALE_SECONDS = 2.5
 POSITION_PREDICTION_LEAD_SECONDS = 0.18
+POSITION_PREDICTION_RENDER_MARGIN_SECONDS = 0.08
+MAX_POSITION_PREDICTION_LEAD_SECONDS = 0.5
 POSITION_VELOCITY_SMOOTHING_SECONDS = 0.35
 POSITION_ALPHA_MOVING = 0.75
 POSITION_ALPHA_STATIONARY = 0.12
@@ -84,6 +87,23 @@ MAX_GPS_PREDICTION_SECONDS = 2.0
 MAX_GPS_PREDICTION_DISTANCE_METERS = 75.0
 GPS_FUTURE_TIMESTAMP_TOLERANCE_SECONDS = 1.0
 GPS_AGE_STATS_WINDOW = 31
+
+
+def _adaptive_position_prediction_lead(render_ms):
+  """Estimate the forward prediction needed for the next map frame to reach display."""
+  try:
+    render_seconds = max(0.0, float(render_ms)) / 1000.0
+  except (TypeError, ValueError, OverflowError):
+    render_seconds = 0.0
+  if not math.isfinite(render_seconds):
+    render_seconds = 0.0
+  return min(
+    MAX_POSITION_PREDICTION_LEAD_SECONDS,
+    max(
+      POSITION_PREDICTION_LEAD_SECONDS,
+      render_seconds + POSITION_PREDICTION_RENDER_MARGIN_SECONDS,
+    ),
+  )
 
 ROAD_WIDTH_REFERENCE_METERS = 65.0
 MIN_ROAD_WIDTH_SCALE = 0.30
@@ -117,15 +137,16 @@ CASING_EXTRA_M = 4.0
 # them. Applied equally to every layer so there are no width steps at band seams.
 ROAD_WIDTH_SCALE = 0.3
 LAYER_SPECS = (
-  dict(res=1.0, half=700.0, recenter=200.0, classes=(0, 1, 2, 3), lod="full"),   # fine (zoomed in)
-  dict(res=2.0, half=1500.0, recenter=400.0, classes=(0, 1, 2, 3), lod="full"),
-  dict(res=4.0, half=3000.0, recenter=900.0, classes=(1, 2, 3), lod="medium"),
-  dict(res=8.0, half=4500.0, recenter=1000.0, classes=(2, 3), lod="far"),
+  # Single full-detail layer. Its 650 m half-extent covers the complete
+  # camera footprint, including the wider/farther high-speed POV.
+  dict(
+    res=1.0,
+    half=650.0,
+    recenter=180.0,
+    classes=(0, 1, 2, 3),
+    lod="full",
+  ),
 )
-# Forward distances (m) where the renderer switches near->mid and mid->far layers.
-BAND_FORWARD_M = (500.0, 1600.0)
-# While zoomed in, the fine layer covers the nearest band out to this distance.
-FINE_BAND_FORWARD_M = 350.0
 # Warp at N x resolution and average down (INTER_AREA). 1 = off (fastest).
 SUPERSAMPLE = 1
 LAYER_RETRY_SECONDS = 5.0
@@ -135,6 +156,10 @@ TARGET_RENDER_FPS = 20.0
 FRAME_BUDGET_MS = 1000.0 / TARGET_RENDER_FPS
 RENDER_STATS_WINDOW = 120
 RENDER_STATS_LOG_INTERVAL_SECONDS = 5.0
+
+# Traffic-light markers ease in/out instead of popping as the query window changes.
+STOP_OVERLAY_FADE_IN_SECONDS = 0.22
+STOP_OVERLAY_FADE_OUT_SECONDS = 0.28
 
 # Road hierarchy: 0 = local/service, 1 = residential/collector,
 # 2 = arterial, 3 = major/highway.
@@ -632,9 +657,7 @@ def _quantize_road_pixels(image):
 
 
 class LocalMapRenderer:
-  def __init__(self, map_root=None):
-    if map_root is None:
-      map_root = os.environ.get("ZOOMPILOT_OFFLINE_MAP_DIR")
+  def __init__(self, map_root=None, use_stop_index=False):
     if map_root is None:
       map_root = Path(Paths.mapd_root()) / "offline"
 
@@ -642,7 +665,12 @@ class LocalMapRenderer:
     schema_path = Path(__file__).with_name("local_map.capnp")
     self.schema = capnp.load(str(schema_path))
 
+    self.stop_index = StopIndex(self.map_root) if use_stop_index else None
+
     self.cache = OrderedDict()
+    self._stop_target_tracker = StopTargetTracker()
+    self._stop_overlay_fades = {}
+    self._stop_overlay_fade_time = time.monotonic()
     self._tile_lock = threading.Lock()
 
     # LOD raster layers and their background rebuild state.
@@ -668,7 +696,6 @@ class LocalMapRenderer:
     self._last_pitch_update = None
     self._zoom = None
     self._last_zoom_update = None
-    self._use_fine_layer = False
     self._turn_anticipation = 0.0
     self._last_turn_anticipation_update = None
     self._distance_to_turn = None
@@ -683,6 +710,7 @@ class LocalMapRenderer:
     self._gps_prediction_seconds = 0.0
     self._gps_prediction_distance_m = 0.0
     self._gps_prediction_clamped = False
+    self._last_position_prediction_lead_seconds = POSITION_PREDICTION_LEAD_SECONDS
 
     if not self.map_root.is_dir():
       raise FileNotFoundError(
@@ -747,14 +775,14 @@ class LocalMapRenderer:
         return None
 
       try:
-        data = path.read_bytes()
-        offline = self.schema.Offline.from_bytes_packed(data)
+        # Compact v1.12.0 tiles contain only ways and their coordinates.
+        # Never scan tagged nodes or parse per-way JSON in the render path.
+        offline = self.schema.Offline.from_bytes_packed(path.read_bytes())
         records = []
 
         for way in offline.ways:
           if len(way.nodes) < 2:
             continue
-
           coordinates = np.asarray(
             [(node.longitude, node.latitude) for node in way.nodes],
             dtype=np.float64,
@@ -772,23 +800,22 @@ class LocalMapRenderer:
           mercator_points = _mercator(coordinates)
           if not np.isfinite(mercator_points).all():
             continue
-
           road_class = _road_metadata(way)
           quantized = np.rint(
             mercator_points * EARTH_CIRCUMFERENCE
           ).astype(np.int64)
-          geometry_key = min(quantized.tobytes(), quantized[::-1].tobytes())
-
+          geometry_key = min(
+            quantized.tobytes(),
+            quantized[::-1].tobytes(),
+          )
           latitude = float(np.mean(coordinates[:, 1]))
-          # Simplified variants are built once while decoding the tile.
-          lod_medium = _simplify_mercator(mercator_points, 1.5, latitude)
-          lod_far = _simplify_mercator(mercator_points, 4.0, latitude)
+          lod_medium = _simplify_mercator(mercator_points, 3.0, latitude)
+          lod_far = _simplify_mercator(mercator_points, 8.0, latitude)
           records.append((
             mercator_points, lod_medium, lod_far, road_class, geometry_key,
           ))
 
         tile = self._tile_from_records(records)
-
       except Exception as exc:
         raise RuntimeError(f"Failed to decode map tile {path}: {exc}") from exc
 
@@ -797,6 +824,293 @@ class LocalMapRenderer:
       while len(self.cache) > TILE_CACHE_SIZE:
         self.cache.popitem(last=False)
       return tile
+
+  def _load_stop_query_data(self, longitude, latitude, max_distance_m):
+    """Read stop controls and approach roads only from the SQLite index."""
+    if self.stop_index is None:
+      return [], []
+    tiles = [
+      self._tile_path(south, west)
+      for south, west in self._window_tile_indices(longitude, latitude, max_distance_m)
+    ]
+    return self.stop_index._load(tiles, longitude, latitude, max_distance_m)
+
+  def get_stop_feature_data(self, longitude, latitude, bearing, max_distance_m=250.0,
+                            route=None):
+    """Return planner matches and display markers from one SQLite lookup."""
+    longitude, latitude, bearing = float(longitude), float(latitude), float(bearing)
+    max_distance_m = max(0.0, float(max_distance_m))
+    roads, features = self._load_stop_query_data(longitude, latitude, max_distance_m)
+    matches = project_stop_features_on_roads(
+      roads, features, longitude, latitude, bearing,
+      max_distance_m=max_distance_m, route=route,
+    ) or []
+    matched = {
+      (feature.get("kind"), feature.get("id")): feature
+      for feature in matches
+    }
+
+    angle = math.radians(bearing)
+    sin_b, cos_b = math.sin(angle), math.cos(angle)
+    markers = []
+    for feature in features:
+      if feature.get("kind") != "traffic_signals":
+        continue
+      try:
+        feature_lon = float(feature["longitude"])
+        feature_lat = float(feature["latitude"])
+        east, north = _geo_to_local(
+          feature_lon, feature_lat, longitude, latitude,
+        )
+      except (KeyError, TypeError, ValueError, OverflowError):
+        continue
+
+      forward = float(east * sin_b + north * cos_b)
+      lateral = float(east * cos_b - north * sin_b)
+      heading_error = abs(math.degrees(math.atan2(lateral, max(forward, 1e-3))))
+      if (forward < -10.0 or forward > max_distance_m or abs(lateral) > 120.0
+          or heading_error > 55.0):
+        continue
+
+      marker = {
+        "kind": "traffic_signals",
+        "id": feature.get("id"),
+        "longitude": feature_lon,
+        "latitude": feature_lat,
+        "distance_m": math.hypot(east, north),
+        "lateral_m": lateral,
+        "association": "unassociated",
+        "confidence": 0.0,
+      }
+      association = matched.get(("traffic_signals", feature.get("id")))
+      if association is not None:
+        marker.update({
+          "association": association.get("association", "unassociated"),
+          "confidence": association.get("confidence", 0.0),
+          "approach_way_id": association.get("approach_way_id"),
+          "intersection_id": association.get("intersection_id"),
+          "distance_m": association.get("distance_m", marker["distance_m"]),
+          "lateral_m": association.get("lateral_m", marker["lateral_m"]),
+        })
+      markers.append(marker)
+
+    return matches, sorted(markers, key=lambda item: item["distance_m"])
+
+  def get_upcoming_stop_features(self, longitude, latitude, bearing, max_distance_m=250.0,
+                                 route=None):
+    matches, _ = self.get_stop_feature_data(
+      longitude, latitude, bearing, max_distance_m=max_distance_m, route=route,
+    )
+    return matches
+
+  def get_stop_feature_overlay(self, longitude, latitude, bearing, max_distance_m=250.0,
+                               route=None):
+    _, markers = self.get_stop_feature_data(
+      longitude, latitude, bearing, max_distance_m=max_distance_m, route=route,
+    )
+    return markers
+
+  def _update_stop_overlay_fades(self, features, now=None):
+    """Keep recently visible signals briefly so their markers can fade out."""
+    now = time.monotonic() if now is None else float(now)
+    dt = max(0.0, now - self._stop_overlay_fade_time)
+    self._stop_overlay_fade_time = now
+
+    visible = {}
+    for feature in features or ():
+      key = (feature.get("kind"), feature.get("id"))
+      if key[1] is None:
+        key = (key[0], feature.get("longitude"), feature.get("latitude"))
+      visible[key] = feature
+
+    for key, feature in visible.items():
+      state = self._stop_overlay_fades.get(key)
+      if state is None:
+        # Start transparent even if the renderer was idle before this feature
+        # entered the view.
+        state = {"feature": dict(feature), "alpha": 0.0, "new": True}
+        self._stop_overlay_fades[key] = state
+      else:
+        state["feature"] = dict(feature)
+
+    faded = []
+    for key, state in list(self._stop_overlay_fades.items()):
+      appearing = key in visible
+      if appearing and state.pop("new", False):
+        pass
+      else:
+        duration = STOP_OVERLAY_FADE_IN_SECONDS if appearing else STOP_OVERLAY_FADE_OUT_SECONDS
+        step = dt / max(0.01, duration)
+        state["alpha"] = min(1.0, state["alpha"] + step) if appearing else max(0.0, state["alpha"] - step)
+
+      if state["alpha"] <= 0.0 and not appearing:
+        del self._stop_overlay_fades[key]
+        continue
+
+      marker = dict(state["feature"])
+      marker["_overlay_alpha"] = state["alpha"]
+      faded.append(marker)
+
+    return faded
+
+  def _draw_stop_feature_overlay(self, image, features, longitude, latitude, bearing, camera, zoom):
+    """Draw mapped traffic-light symbols; confirmed, inferred and unknown differ."""
+    angle = math.radians(float(bearing))
+    sin_b, cos_b = math.sin(angle), math.cos(angle)
+
+    for feature in features or ():
+      alpha = min(1.0, max(0.0, float(feature.get("_overlay_alpha", 1.0))))
+      if alpha <= 0.0:
+        continue
+      try:
+        east, north = _geo_to_local(
+          feature["longitude"], feature["latitude"], longitude, latitude,
+        )
+      except (KeyError, TypeError, ValueError, OverflowError):
+        continue
+
+      right = (east * cos_b - north * sin_b) * zoom
+      forward = (east * sin_b + north * cos_b) * zoom
+      depth = forward * camera["cos"] + camera["height"] * camera["sin"]
+      if not math.isfinite(depth) or depth <= 1.0 or forward < -5.0:
+        continue
+
+      screen_x = camera["ego_x"] + camera["focal_x"] * right / depth
+      screen_y = camera["horizon_y"] + camera["focal"] * (
+        camera["height"] * camera["cos"] - forward * camera["sin"]
+      ) / depth
+      if not (math.isfinite(screen_x) and math.isfinite(screen_y)):
+        continue
+      if not (-12 <= screen_x < SIZE + 12 and -12 <= screen_y < SIZE + 12):
+        continue
+
+      center_x, center_y = int(round(screen_x)), int(round(screen_y))
+      scale = min(1.25, max(0.45, camera["reference_depth"] / depth))
+      width = max(6, int(round(10 * scale)))
+      height = max(14, int(round(22 * scale)))
+      half_width = width // 2
+      half_height = height // 2
+      x0, y0 = center_x - half_width, center_y - half_height
+      x1, y1 = center_x + half_width, center_y + half_height
+
+      # Blend the complete marker, including its dark housing, against the map.
+      # This prevents the housing background from popping in ahead of the icon.
+      marker_background = image.copy() if alpha < 1.0 else None
+
+      association = feature.get("association", "unassociated")
+      if association == "way_member":
+        frame, bulbs, thickness = 255, (255, 175, 95), 2
+      elif association == "intersection_inferred":
+        frame, bulbs, thickness = 195, (195, 140, 85), 1
+      elif association == "direction_tag":
+        frame, bulbs, thickness = 225, (225, 160, 90), 1
+      else:
+        frame, bulbs, thickness = 105, (105, 105, 105), 1
+
+      if association == "intersection_inferred":
+        cv2.circle(image, (center_x, center_y), max(5, half_height + 3), 145, 1, cv2.LINE_AA)
+
+      cv2.rectangle(image, (x0, y0), (x1, y1), frame, thickness, cv2.LINE_AA)
+      cv2.rectangle(
+        image, (x0 + 2, y0 + 2), (x1 - 2, y1 - 2),
+        BACKGROUND, -1, cv2.LINE_AA,
+      )
+
+      bulb_y = (y0 + max(3, int(round(4 * scale))),
+                center_y,
+                y1 - max(3, int(round(4 * scale))))
+      radius = max(1, int(round(1.6 * scale)))
+      for y, value in zip(bulb_y, bulbs):
+        bulb_thickness = 1 if association == "unassociated" else -1
+        cv2.circle(image, (center_x, y), radius, value, bulb_thickness, cv2.LINE_AA)
+
+      cv2.line(
+        image, (center_x, y1), (center_x, y1 + max(2, int(round(4 * scale)))),
+        frame, 1, cv2.LINE_AA,
+      )
+      if marker_background is not None:
+        blended = cv2.addWeighted(image, alpha, marker_background, 1.0 - alpha, 0.0)
+        image[:] = blended
+
+
+
+  def update_vehicle_position(self, longitude, latitude, bearing, speed_mps=None,
+                              gps_timestamp_ms=None, prediction_lead_seconds=None):
+    """Advance the shared GPS estimator and return its present-time vehicle pose.
+
+    Call once per mapsd cycle and pass the returned state to render() so the
+    map and stop-line distance use the exact same latency-corrected position.
+    """
+    (
+      predicted_longitude,
+      predicted_latitude,
+      current_speed,
+      pitch_degrees,
+      zoom,
+    ) = self._update_speed_and_pitch(
+      longitude,
+      latitude,
+      bearing,
+      speed_mps,
+      gps_timestamp_ms,
+      prediction_lead_seconds,
+    )
+
+    pose_bearing = float(bearing) if bearing is not None else 0.0
+    if current_speed >= 1.5:
+      pose_bearing = math.degrees(math.atan2(
+        float(self._velocity_en[0]), float(self._velocity_en[1]),
+      )) % 360.0
+
+    return {
+      "longitude": float(predicted_longitude),
+      "latitude": float(predicted_latitude),
+      "bearing": float(pose_bearing),
+      "speed_mps": float(current_speed),
+      "pitch_degrees": float(pitch_degrees),
+      "zoom": float(zoom),
+      "position_prediction_lead_seconds": float(self._last_position_prediction_lead_seconds),
+    }
+
+  def get_stop_line_distance(self, longitude, latitude, bearing,
+                             max_distance_m=250.0, stop_features=None):
+    """Return the active stop target, retaining it through temporary map gaps."""
+    if stop_features is None:
+      stop_features = self.get_upcoming_stop_features(
+        longitude, latitude, bearing, max_distance_m=max_distance_m,
+      )
+
+    candidates = [
+      item for item in stop_features
+      if item.get("kind") in ("stop_line", "traffic_signals")
+    ]
+    selected = self._stop_target_tracker.update(
+      candidates, self._filtered_speed_mps,
+    )
+    if selected is None:
+      return {
+        "valid": False,
+        "state": self._stop_target_tracker.last_state,
+        "timestamp": time.monotonic(),
+      }
+
+    distance = float(selected["distance_m"])
+    return {
+      "valid": True,
+      "state": "at_line" if distance <= 1.0 else "approaching",
+      "target_kind": selected["kind"],
+      "target_id": selected.get("id"),
+      "distance_m": distance,
+      "lateral_m": float(selected.get("lateral_m", 0.0)),
+      "approach_way_id": selected.get("approach_way_id"),
+      "association": selected.get("association"),
+      "confidence": selected.get("confidence"),
+      "intersection_id": selected.get("intersection_id"),
+      "route_movement": selected.get("route_movement"),
+      "route_turn_degrees": selected.get("route_turn_degrees"),
+      "timestamp": time.monotonic(),
+    }
+
 
   @staticmethod
   def _window_tile_indices(longitude, latitude, half_m):
@@ -1040,101 +1354,92 @@ class LocalMapRenderer:
       self._layer_retry_time[index] = time.monotonic() + LAYER_RETRY_SECONDS
       self._layer_busy[index] = False
 
+  def _start_layer_worker(self, index, longitude, latitude):
+    """Start one background layer build without blocking the render thread."""
+
+    if self._layer_busy[index]:
+      return
+
+    self._layer_busy[index] = True
+    try:
+      threading.Thread(
+        target=self._layer_worker,
+        args=(index, longitude, latitude),
+        daemon=True,
+      ).start()
+    except Exception:
+      self._layer_busy[index] = False
+      self._layer_retry_time[index] = time.monotonic() + LAYER_RETRY_SECONDS
+      logging.exception("mapsd renderer: could not start layer %d worker", index)
+
   def _update_layers(self, longitude, latitude, origin):
-    """Swap finished rebuilds, build missing layers, start rebuilds when drifting."""
+    """Initialize and recenter the single full-detail layer in the background."""
 
     now = time.monotonic()
-    for index, spec in enumerate(LAYER_SPECS):
-      pending = self._layer_pending[index]
-      if pending is not None:
-        self._layers[index] = pending
-        self._layer_pending[index] = None
-        self._layer_busy[index] = False
 
-      layer = self._layers[index]
-      if layer is None:
-        # First frame (or first use): build synchronously.
-        self._layers[index] = self._build_layer(longitude, latitude, spec)
-      elif (
-        not self._layer_busy[index]
-        and now >= self._layer_retry_time[index]
-        and float(np.linalg.norm(self._layer_offset(layer, origin))) > spec["recenter"]
-      ):
-        self._layer_busy[index] = True
-        threading.Thread(
-          target=self._layer_worker,
-          args=(index, longitude, latitude),
-          daemon=True,
-        ).start()
+    # Publish a completed background build.
+    pending = self._layer_pending[0]
+    if pending is not None:
+      self._layers[0] = pending
+      self._layer_pending[0] = None
+      self._layer_busy[0] = False
+
+    if self._layer_busy[0]:
+      return
+
+    spec = LAYER_SPECS[0]
+    layer = self._layers[0]
+    missing = layer is None
+    needs_recenter = (
+      layer is not None
+      and float(np.linalg.norm(self._layer_offset(layer, origin)))
+      > spec["recenter"]
+    )
+
+    if (missing or needs_recenter) and now >= self._layer_retry_time[0]:
+      self._start_layer_worker(0, longitude, latitude)
 
   def prefetch(self, route, bearing=0.0, speed_mps=None):
-    """Build the LOD layers around the route origin before the first frame."""
+    """Start progressive layer initialization without blocking navigation startup."""
 
     if route is None or len(route) == 0:
       return
 
     longitude, latitude = route[0]
-    for index, spec in enumerate(LAYER_SPECS):
-      if self._layers[index] is None:
-        self._layers[index] = self._build_layer(longitude, latitude, spec)
+    origin = _mercator(
+      np.asarray([[longitude, latitude]], dtype=np.float64)
+    )[0]
+    self._update_layers(longitude, latitude, origin)
 
   def _warp_roads(self, origin, bearing, camera, zoom=1.0):
-    """Fill the screen with bands, each warped from the LOD layer suited to its distance.
+    """Warp the single full-detail road layer over the complete camera view."""
 
-    Band distances are real metres; the camera works in zoomed ground units, so
-    they are multiplied by `zoom` before converting to screen rows.
-    """
+    layer = self._layers[0]
+    if layer is None:
+      return np.full((SIZE, SIZE), BACKGROUND, dtype=np.uint8)
 
+    matrix = _layer_matrix(
+      layer, self._layer_offset(layer, origin), bearing, camera, zoom
+    )
     ss = max(1, int(SUPERSAMPLE))
-    out = np.full((SIZE * ss, SIZE * ss), BACKGROUND, dtype=np.uint8)
+    if ss > 1:
+      scale = np.diag((float(ss), float(ss), 1.0))
+      matrix = scale @ matrix
 
-    fine_layer, near_layer, mid_layer, far_layer = self._layers
-    if self._use_fine_layer:
-      real_edges = (BAND_FORWARD_M[1], BAND_FORWARD_M[0], FINE_BAND_FORWARD_M)
-      layers = (far_layer, mid_layer, near_layer, fine_layer)
-    else:
-      real_edges = (BAND_FORWARD_M[1], BAND_FORWARD_M[0])
-      layers = (far_layer, mid_layer, near_layer)
-
-    # Rows above y_far stay background: they would otherwise invert onto ground
-    # behind the camera.
-    visible_forward = camera["view_forward_m"]
-    rows = [int(math.ceil(max(0.0, _y_of_forward(visible_forward, camera))))]
-    for edge in real_edges:
-      row = int(_y_of_forward(min(edge * zoom, visible_forward), camera))
-      rows.append(int(min(SIZE, max(rows[-1], row))))
-    rows.append(SIZE)
-
-    scale = np.diag((float(ss), float(ss), 1.0))
-    for layer, row_start, row_end in zip(layers, rows[:-1], rows[1:]):
-      if row_end <= row_start:
-        continue
-      matrix = _layer_matrix(
-        layer, self._layer_offset(layer, origin), bearing, camera, zoom
-      )
-      shift = np.array([
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, -float(row_start * ss)],
-        [0.0, 0.0, 1.0],
-      ], dtype=np.float64)
-      warped = cv2.warpPerspective(
-        layer["img"],
-        shift @ scale @ matrix,
-        (SIZE * ss, (row_end - row_start) * ss),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=BACKGROUND,
-      )
-
-      # Restore categorical road colors after interpolation.
-      # This prevents blended pixels from becoming the route color (128).
-      warped = _quantize_road_pixels(warped)
-
-      out[row_start * ss:row_end * ss] = warped
+    warped = cv2.warpPerspective(
+      layer["img"],
+      matrix,
+      (SIZE * ss, SIZE * ss),
+      flags=cv2.INTER_LINEAR,
+      borderMode=cv2.BORDER_CONSTANT,
+      borderValue=BACKGROUND,
+    )
+    warped = _quantize_road_pixels(warped)
 
     if ss > 1:
-      out = cv2.resize(out, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
-    return out
+      warped = cv2.resize(warped, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+
+    return warped
 
   # ---------------------------------------------------------------------------
   # GPS prediction, smoothing and camera pitch
@@ -1160,7 +1465,8 @@ class LocalMapRenderer:
     return True, age, prediction_age, age > MAX_GPS_PREDICTION_SECONDS
 
   def _update_speed_and_pitch(
-    self, longitude, latitude, bearing, speed_mps, gps_timestamp_ms=None
+    self, longitude, latitude, bearing, speed_mps, gps_timestamp_ms=None,
+    prediction_lead_seconds=None,
   ):
     """Correct GPS latency, smooth the position, and update camera pitch.
 
@@ -1381,10 +1687,21 @@ class LocalMapRenderer:
         new_anchor[1],
       )
 
-    predicted_position = (
-      self._position_en
-      + self._velocity_en * POSITION_PREDICTION_LEAD_SECONDS
-    )
+    if prediction_lead_seconds is None:
+      prediction_lead_seconds = _adaptive_position_prediction_lead(
+        self.last_render_stats.get("total_ms", 0.0),
+      )
+    try:
+      prediction_lead_seconds = float(prediction_lead_seconds)
+    except (TypeError, ValueError, OverflowError):
+      prediction_lead_seconds = POSITION_PREDICTION_LEAD_SECONDS
+    if not math.isfinite(prediction_lead_seconds):
+      prediction_lead_seconds = POSITION_PREDICTION_LEAD_SECONDS
+    prediction_lead_seconds = float(np.clip(
+      prediction_lead_seconds, 0.0, MAX_POSITION_PREDICTION_LEAD_SECONDS,
+    ))
+    self._last_position_prediction_lead_seconds = prediction_lead_seconds
+    predicted_position = self._position_en + self._velocity_en * prediction_lead_seconds
     predicted_longitude, predicted_latitude = _local_to_geo(
       predicted_position[0],
       predicted_position[1],
@@ -1460,8 +1777,6 @@ class LocalMapRenderer:
         log_target_zoom - log_zoom
       )
       self._zoom = math.exp(log_zoom)
-
-    # Fine-layer selection happens in render() from the final (turn-adjusted) zoom.
 
     return (
       predicted_longitude,
@@ -1550,6 +1865,9 @@ class LocalMapRenderer:
     """Keep a rolling frame-time window and log it periodically."""
 
     self._render_stats.append(stats)
+    # This is consumed by the next render's position extrapolation. Keep it
+    # current every frame rather than only refreshing it during periodic logs.
+    self.last_render_stats = dict(stats)
     now = time.monotonic()
     if now - self._last_stats_log < RENDER_STATS_LOG_INTERVAL_SECONDS:
       return
@@ -1573,14 +1891,16 @@ class LocalMapRenderer:
         "check=%.1fms route+ego=%.1fms | "
         "tiles=%d ways=%d rebuilding=%d speed=%.1fm/s pitch=%.1fdeg zoom=%.2f "
         "gps_age=%.2fs gps_age_med=%.2fs gps_predict=%.2fs/%.1fm "
-        "timestamp_valid=%s clamped=%s footprint=F%.0f/S%.0f/R%.0fm",
+        "display_lead=%.2fs timestamp_valid=%s clamped=%s "
+        "footprint=F%.0f/S%.0f/R%.0fm",
         stats["total_ms"], avg_ms, p95_ms, max_ms, FRAME_BUDGET_MS,
         over_budget, len(totals), stats["layer_update_ms"],
         stats["warp_ms"], stats["check_ms"], stats["route_draw_ms"],
         stats["tile_count"], stats["road_count"], stats["layers_rebuilding"],
         stats["speed_mps"], stats["pitch_degrees"], stats["zoom"], stats["gps_age_seconds"],
         gps_age_median, stats["gps_prediction_seconds"],
-        stats["gps_prediction_distance_m"], stats["gps_timestamp_valid"],
+        stats["gps_prediction_distance_m"], stats["position_prediction_lead_seconds"],
+        stats["gps_timestamp_valid"],
         stats["gps_prediction_clamped"], stats["view_forward_m"],
         stats["view_side_m"], stats["view_rear_m"],
       )
@@ -1594,6 +1914,8 @@ class LocalMapRenderer:
     speed_mps=None,
     gps_timestamp_ms=None,
     route_tracker=None,
+    position_state=None,
+    stop_overlay_features=None,
   ):
     """Render the map around a latency-corrected GPS position.
 
@@ -1615,27 +1937,34 @@ class LocalMapRenderer:
     """
 
     total_start = time.perf_counter()
-    (
-      predicted_longitude,
-      predicted_latitude,
-      current_speed,
-      pitch_degrees,
-      zoom,
-    ) = self._update_speed_and_pitch(
-      longitude,
-      latitude,
-      bearing,
-      speed_mps,
-      gps_timestamp_ms,
-    )
-
-    render_bearing = float(bearing) if bearing is not None else 0.0
-    if route_tracker is not None:
-      snapped_pose = route_tracker.snap(predicted_longitude, predicted_latitude)
-      if snapped_pose is not None and len(snapped_pose) >= 3:
-        predicted_longitude = float(snapped_pose[0])
-        predicted_latitude = float(snapped_pose[1])
-        render_bearing = float(snapped_pose[2])
+    if position_state is None:
+      (
+        predicted_longitude,
+        predicted_latitude,
+        current_speed,
+        pitch_degrees,
+        zoom,
+      ) = self._update_speed_and_pitch(
+        longitude,
+        latitude,
+        bearing,
+        speed_mps,
+        gps_timestamp_ms,
+      )
+      render_bearing = float(bearing) if bearing is not None else 0.0
+      if route_tracker is not None:
+        snapped_pose = route_tracker.snap(predicted_longitude, predicted_latitude)
+        if snapped_pose is not None and len(snapped_pose) >= 3:
+          predicted_longitude = float(snapped_pose[0])
+          predicted_latitude = float(snapped_pose[1])
+          render_bearing = float(snapped_pose[2])
+    else:
+      predicted_longitude = float(position_state["longitude"])
+      predicted_latitude = float(position_state["latitude"])
+      current_speed = float(position_state["speed_mps"])
+      pitch_degrees = float(position_state["pitch_degrees"])
+      zoom = float(position_state["zoom"])
+      render_bearing = float(position_state["bearing"])
 
     pitch_degrees, zoom = self._apply_turn_anticipation(
       route,
@@ -1645,13 +1974,6 @@ class LocalMapRenderer:
       pitch_degrees,
       zoom,
     )
-
-    # Choose the fine (1 m/px) layer from the final zoom, including turn zoom,
-    # with hysteresis so it does not flicker.
-    if self._use_fine_layer:
-      self._use_fine_layer = zoom >= ZOOM_FINE_LAYER_OFF
-    else:
-      self._use_fine_layer = zoom >= ZOOM_FINE_LAYER_ON
 
     camera = _camera_cached(int(round(pitch_degrees * 10)))
     origin = _mercator(
@@ -1701,6 +2023,16 @@ class LocalMapRenderer:
         _draw_polyline(image, route_pixels, ROUTE_CASING_COLOR, route_casing_width)
         _draw_polyline(image, route_pixels, ROUTE_COLOR, route_width)
 
+    # Markers are produced by StopFeatureWorker from SQLite. Rendering only
+    # projects and draws the latest published values; it performs no DB lookup.
+    stop_markers = list(stop_overlay_features or ())
+    faded_stop_markers = self._update_stop_overlay_fades(stop_markers)
+    self._draw_stop_feature_overlay(
+      image, faded_stop_markers, predicted_longitude, predicted_latitude,
+      render_bearing, camera, zoom,
+    )
+    stop_marker_count = len(stop_markers)
+
     _draw_vehicle(image)
     route_draw_ms = (time.perf_counter() - stage_start) * 1000.0
 
@@ -1711,6 +2043,7 @@ class LocalMapRenderer:
       "warp_ms": warp_ms,
       "check_ms": check_ms,
       "route_draw_ms": route_draw_ms,
+      "stop_marker_count": stop_marker_count,
       "total_ms": total_ms,
       "road_count": sum(layer["ways"] for layer in self._layers if layer is not None),
       "tile_count": len(self.cache),
@@ -1727,6 +2060,10 @@ class LocalMapRenderer:
       "predicted_longitude": predicted_longitude,
       "predicted_latitude": predicted_latitude,
       "render_bearing": render_bearing,
+      "position_prediction_lead_seconds": (
+        float(position_state.get("position_prediction_lead_seconds", POSITION_PREDICTION_LEAD_SECONDS))
+        if position_state is not None else float(self._last_position_prediction_lead_seconds)
+      ),
       "gps_timestamp_valid": self._gps_timestamp_valid,
       "gps_age_seconds": self._gps_age_seconds,
       "gps_prediction_seconds": self._gps_prediction_seconds,

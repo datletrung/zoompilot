@@ -114,7 +114,28 @@ def _switch_mazda_long(params: Params) -> None:
     cloudlog.exception("params_migration_zp: Mazda longitudinal switch failed, retrying next boot")
 
 
+def _migrate_red_light_assist_to_map_only(params: Params) -> None:
+  # Existing installs used either the original boolean or the later mode selector.
+  # Collapse prior enabled modes into the map-only toggle once; preserve later driver choices.
+  marker = "RedLightAssistMapOnlyMigrated"
+  if params.get_bool(marker):
+    return
+  try:
+    enabled = params.get_bool("RedLightAssist")
+    if params.get_bool("RedLightAssistModeMigrated"):
+      try:
+        enabled = int(params.get("RedLightAssistMode", return_default=True) or 0) != 0
+      except (TypeError, ValueError):
+        pass
+    params.put_bool("RedLightAssist", enabled, block=True)
+    params.put_bool(marker, True, block=True)
+    cloudlog.info(f"params_migration_zp: migrated map-only red light assist (enabled={enabled})")
+  except Exception:
+    cloudlog.exception("params_migration_zp: map-only red-light-assist migration failed, retrying next boot")
+
+
 def run_migration_zp(params: Params) -> None:
+  _migrate_red_light_assist_to_map_only(params)
   _seed_sunnypilot_training(params)
   _migrate_e2e_assists_on(params)
   _migrate_lane_center_ui(params)

@@ -86,6 +86,79 @@ sections:
       label: Relaxed
     enablement:
     - $ref: '#/macros/longitudinal'
+- id: map_stop_assist
+  title: Map Stop Assist
+  description: Use mapped traffic signals and stop lines as a stop-distance reference. The model must predict the stop; a lead vehicle or predicted acceleration immediately returns control to the model.
+  visibility:
+  - $ref: '#/macros/longitudinal'
+  items:
+  - key: RedLightAssist
+    widget: toggle
+    title: Map Stop Assist
+    description: Use OSM traffic signals and physical stop lines to assist braking. Map data does not initiate braking by itself.
+    enablement:
+    - $ref: '#/macros/not_engaged'
+  sub_panels:
+  - id: map_stop_assist_settings
+    label: Map Stop Assist Settings
+    trigger_key: RedLightAssist
+    trigger_condition:
+      type: param
+      key: RedLightAssist
+      equals: true
+    items:
+    - key: RedLightAssistMinDecel
+      widget: option
+      title: Minimum Model Deceleration
+      description: Minimum average model-predicted deceleration over the next 1–2 seconds before Map Stop Assist can add braking. This is a trigger threshold, not a limit on available assist braking.
+      min: 0.2
+      max: 2.5
+      step: 0.1
+      unit: m/s²
+      enablement:
+      - type: param
+        key: RedLightAssist
+        equals: true
+      - $ref: '#/macros/not_engaged'
+    - key: RedLightAssistMinSpeed
+      widget: option
+      title: Minimum Activation Speed
+      description: Map Stop Assist will not activate below this vehicle speed.
+      min: 3.0
+      max: 12.0
+      step: 0.5
+      unit: m/s
+      enablement:
+      - type: param
+        key: RedLightAssist
+        equals: true
+      - $ref: '#/macros/not_engaged'
+    - key: RedLightAssistTrafficLightBuffer
+      widget: option
+      title: Traffic-Light Buffer
+      description: Stopping distance reserved before a mapped traffic signal.
+      min: 5.0
+      max: 30.0
+      step: 1.0
+      unit: m
+      enablement:
+      - type: param
+        key: RedLightAssist
+        equals: true
+      - $ref: '#/macros/not_engaged'
+    - key: RedLightAssistStopLineBuffer
+      widget: option
+      title: Stop-Line Buffer
+      description: Stopping distance reserved before a mapped physical stop line.
+      min: 0.0
+      max: 15.0
+      step: 0.5
+      unit: m
+      enablement:
+      - type: param
+        key: RedLightAssist
+        equals: true
+      - $ref: '#/macros/not_engaged'
 - id: custom_acc_increments
   title: Custom ACC Speed Intervals
   description: ''

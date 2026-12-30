@@ -147,6 +147,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ChestnutRetry", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"InitialCruiseSpeedKph", {PERSISTENT, INT, "40"}},
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
+    {"OsmStopFeatures", {CLEAR_ON_MANAGER_START | DONT_LOG, BYTES}},
+    {"OsmStopLineDistance", {CLEAR_ON_MANAGER_START | DONT_LOG, BYTES}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_Pairing", {CLEAR_ON_MANAGER_START, JSON}},
@@ -191,6 +193,15 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsReleaseSpBranch", {CLEAR_ON_MANAGER_START, BOOL}},
     {"LastGPSPositionFused", {PERSISTENT, STRING}},
     {"LeadDepartAlert", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"RedLightAssist", {PERSISTENT | BACKUP, BOOL, "0"}},  // map-only stop assist
+    {"RedLightAssistMode", {PERSISTENT | BACKUP, INT, "0"}},  // deprecated: retained for one-time map-only migration
+    {"RedLightAssistMinDecel", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // minimum model-predicted deceleration, m/s^2
+    {"RedLightAssistMinSpeed", {PERSISTENT | BACKUP, FLOAT, "6.0"}},  // minimum activation speed, m/s
+    {"RedLightAssistTrafficLightBuffer", {PERSISTENT | BACKUP, FLOAT, "15.0"}},  // stop short of mapped traffic signals, metres
+    {"RedLightAssistStopLineBuffer", {PERSISTENT | BACKUP, FLOAT, "5.0"}},  // stop short of mapped stop lines, metres
+    {"RedLightAssistMinLatchTime", {PERSISTENT | BACKUP, FLOAT, "0.5"}},  // deprecated: unused legacy latch setting
+    {"RedLightAssistModeMigrated", {PERSISTENT | BACKUP, BOOL}},
+    {"RedLightAssistMapOnlyMigrated", {PERSISTENT | BACKUP, BOOL}},
     {"MapboxToken", {PERSISTENT | DONT_LOG, STRING}},
     {"MaxTimeOffroad", {PERSISTENT | BACKUP, INT, "1800"}},
     {"ModelRunnerTypeCache", {CLEAR_ON_ONROAD_TRANSITION, INT}},
@@ -278,6 +289,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"MapAdvisorySpeedLimit", {CLEAR_ON_ONROAD_TRANSITION, FLOAT}},
     {"Mapd_ClearCache", {CLEAR_ON_MANAGER_START, BOOL}},
     {"MapdVersion", {PERSISTENT, STRING}},
+    {"MapdCompactTileMigrationRequired", {PERSISTENT, BOOL}},
     {"MapSpeedLimit", {CLEAR_ON_ONROAD_TRANSITION, FLOAT, "0.0"}},
     {"NextMapSpeedLimit", {CLEAR_ON_ONROAD_TRANSITION, JSON}},
     {"Offroad_OSMUpdateRequired", {CLEAR_ON_MANAGER_START, JSON}},

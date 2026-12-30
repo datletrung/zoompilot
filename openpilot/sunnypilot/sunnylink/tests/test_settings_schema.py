@@ -357,3 +357,34 @@ class TestItemCompleteness(OpenpilotTestCase):
     assert lp is not None
     assert "options" in lp
     assert len(lp["options"]) == 3
+
+
+
+class TestRedLightAssistSettings(OpenpilotTestCase):
+  def test_four_mode_selector_and_adjustable_map_threshold(self, schema):
+    cruise = next(panel for panel in schema["panels"] if panel["id"] == "cruise")
+    core = next(section for section in cruise["sections"] if section["id"] == "core_cruise_features")
+    items = {item["key"]: item for item in core["items"]}
+
+    mode = items["RedLightAssistMode"]
+    assert [(option["value"], option["label"]) for option in mode["options"]] == [
+      (0, "Off"),
+      (1, "Model Stop"),
+      (2, "Map Stop"),
+      (3, "Model + Map Stop"),
+    ]
+
+    assert mode["enablement"] == [
+      {"type": "capability", "field": "has_longitudinal_control", "equals": True},
+      {"type": "not_engaged"},
+    ]
+
+    threshold = items["RedLightAssistMinDecel"]
+    assert (threshold["min"], threshold["max"], threshold["step"]) == (0.2, 2.5, 0.1)
+    assert threshold["visibility"] == [{
+      "type": "any",
+      "conditions": [
+        {"type": "param", "key": "RedLightAssistMode", "equals": 2},
+        {"type": "param", "key": "RedLightAssistMode", "equals": 3},
+      ],
+    }]

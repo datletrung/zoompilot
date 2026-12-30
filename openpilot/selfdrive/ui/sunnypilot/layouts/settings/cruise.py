@@ -9,6 +9,7 @@ from enum import IntEnum
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.alpha_longitudinal_toggles import AlphaLongitudinalToggles
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_settings import SpeedLimitSettingsLayout
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_zp import CurveSpeed
+from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.red_light_assist_settings import RedLightAssistSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import icbm_moves_speed_limits
 from openpilot.system.ui.lib.multilang import tr, tr_noop
@@ -52,6 +53,7 @@ class CruiseLayout(Widget):
       param="SmartCruiseControlMap")
 
     self.curve_speed = CurveSpeed(self.scc_v_toggle, self.scc_m_toggle)
+    self.red_light_assist_settings = RedLightAssistSettings()
 
     self.custom_acc_toggle = toggle_item_sp(
       title=tr("Custom ACC Speed Increments"),
@@ -84,6 +86,7 @@ class CruiseLayout(Widget):
       self.scc_m_toggle,
       self.curve_speed.item,
       self.sla_settings_button,
+      *self.red_light_assist_settings.items,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
       self.custom_acc_long_increment,
@@ -101,6 +104,7 @@ class CruiseLayout(Widget):
     self._scroller.show_event()
     self._alpha_long.refresh()
     self.custom_acc_toggle.show_description(True)
+    self.red_light_assist_settings.show_event()
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -135,6 +139,7 @@ class CruiseLayout(Widget):
       has_icbm = has_long = False
 
     self.curve_speed.update_state(has_long or has_icbm)
+    self.red_light_assist_settings.update_state(has_long)
 
     show_custom_acc_desc = False
 

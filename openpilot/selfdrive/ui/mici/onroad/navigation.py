@@ -1,10 +1,16 @@
 import itertools
+import math
+import json
+import platform
+import time
+
 import numpy as np
 import raylib_nb as rl
 
 from msgq.visionipc import VisionIpcClient
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
 from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
@@ -42,6 +48,7 @@ class NavigationPanel(Widget):
     self._eta_label = UnifiedLabel('', 34, FontWeight.BOLD, rl.WHITE, scroll=True)
     self._accent = rl.Color(155, 230, 185, 255)
     self._muted = rl.Color(162, 175, 185, 255)
+    self._mem_params = Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
 
   def _update_state(self):
     if not self._client.is_connected():
@@ -67,16 +74,110 @@ class NavigationPanel(Widget):
   def map_ready(self):
     return self._texture is not None and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
 
-  def _draw_status(self, rect):
-    """What the map is waiting on, in place of the map."""
-    statuses = (
-      ('GPS fix', latest_gps_source(ui_state.sm) is not None),
-      ('Route', self.routing),
-      ('Map frames', self.map_ready),
-    )
-    for i, (name, ok) in enumerate(statuses):
-      gui_label(rl.Rectangle(rect.x + 10, rect.y + 12 + i * 28, rect.width - 20, 26), f'{name}: {"yes" if ok else "no"}', 22,
-                self._accent if ok else self._muted, FontWeight.MEDIUM, alignment_vertical=TextAlignmentVertical.TOP)
+  def _get_stop_line_distance(self):
+    """Read a fresh stop-target distance published by mapsd."""
+    try:
+      raw = self._mem_params.get("OsmStopLineDistance")
+      if not raw:
+        return None
+      payload = json.loads(raw)
+      age = time.monotonic() - float(payload.get("timestamp", 0.0))
+      if age < 0.0 or age > 1.0 or not payload.get("valid", False):
+        return None
+      return payload
+    except (TypeError, ValueError, AttributeError):
+      return None
+
+  @staticmethod
+  def _stop_target_label(kind):
+    return {
+      "stop_line": "STOP LINE",
+      "traffic_signals": "TRAFFIC SIGNAL",
+      "stop": "STOP SIGN",
+      "give_way": "GIVE WAY",
+    }.get(kind, "STOP CONTROL")
+
+  @staticmethod
+  def _format_stop_distance(meters):
+    meters = max(0.0, float(meters))
+    if ui_state.is_metric:
+      return f"{round(meters):.0f} m" if meters < 1000.0 else f"{meters / 1000.0:.2f} km"
+    feet = meters * CV.METER_TO_FOOT
+    return f"{round(feet):.0f} ft" if feet < 5280.0 else f"{feet / 5280.0:.2f} mi"
+
+  def _draw_loading(self, rect):
+    """Draw a rotating globe while mapsd is waiting for a usable map frame."""
+    gps_ready = latest_gps_source(ui_state.sm) is not None
+    route_ready = self.routing
+
+    cx = rect.x + rect.width / 2
+    cy = rect.y + rect.height * 0.39
+    radius = min(rect.width * 0.29, rect.height * 0.23, 78)
+    radius = max(24, radius)
+
+    globe_color = rl.Color(105, 205, 226, 235)
+    faint_color = rl.Color(76, 145, 166, 105)
+    bright_color = rl.Color(175, 225, 235, 210)
+
+    # Subtle outer halo and globe outline.
+    rl.draw_circle_v(rl.Vector2(cx, cy), radius + 8, rl.Color(40, 105, 125, 24))
+    previous = None
+    for segment in range(65):
+      angle = segment * 2.0 * math.pi / 64
+      point = rl.Vector2(cx + radius * math.cos(angle), cy + radius * math.sin(angle))
+      if previous is not None:
+        rl.draw_line_ex(previous, point, 1.5, faint_color)
+      previous = point
+
+    # Latitude rings: projected circles become progressively flatter toward the poles.
+    for latitude in (-0.58, 0.0, 0.58):
+      ring_y = radius * latitude
+      ring_rx = radius * (1.0 if latitude == 0.0 else 0.82)
+      ring_ry = max(2.0, radius * (0.30 if latitude == 0.0 else 0.25))
+      previous = None
+      for segment in range(49):
+        angle = segment * 2.0 * 3.141592653589793 / 48
+        point = rl.Vector2(cx + ring_rx * math.cos(angle),
+                           cy + ring_y + ring_ry * math.sin(angle))
+        if previous is not None:
+          rl.draw_line_ex(previous, point, 1.3, faint_color)
+        previous = point
+
+    # Rotating meridians. Their horizontal radius changes with time to create a globe-turning effect.
+    elapsed = rl.get_time()
+    rotation = elapsed * 1.15
+    for meridian in range(3):
+      phase = rotation + meridian * math.pi / 3
+      horizontal_scale = abs(math.cos(phase))
+      direction = -1.0 if math.sin(phase) < 0 else 1.0
+      previous = None
+      for segment in range(49):
+        angle = -math.pi / 2 + segment * math.pi / 48
+        point = rl.Vector2(
+          cx + direction * radius * horizontal_scale * math.cos(angle),
+          cy + radius * math.sin(angle),
+        )
+        if previous is not None:
+          rl.draw_line_ex(previous, point, 1.6, bright_color if meridian == 0 else faint_color)
+        previous = point
+
+    # A small moving highlight travels around the globe's equator.
+    highlight_angle = elapsed * 1.15
+    highlight = rl.Vector2(cx + radius * math.cos(highlight_angle),
+                           cy + radius * 0.16 * math.sin(highlight_angle))
+    rl.draw_circle_v(highlight, 3.2, globe_color)
+
+    # GPS and route readiness indicators remain visible beneath the globe.
+    dot_y = rect.y + rect.height * 0.76
+    dot_spacing = 25
+    for i, ready in enumerate((gps_ready, route_ready, False)):
+      dot_x = cx + (i - 1) * dot_spacing
+      if ready:
+        rl.draw_circle_v(rl.Vector2(dot_x, dot_y), 9, rl.Color(53, 190, 112, 65))
+        color = rl.Color(83, 220, 139, 255)
+      else:
+        color = rl.Color(91, 108, 119, 220)
+      rl.draw_circle_v(rl.Vector2(dot_x, dot_y), 5.5, color)
 
   def _render(self, rect):
     x, y = rect.x, rect.y
@@ -109,7 +210,26 @@ class NavigationPanel(Widget):
       target = rl.Rectangle(map_rect.x + (map_rect.width - width) / 2, map_rect.y + map_rect.height - height, width, height)
       rl.draw_texture_pro(self._texture, source, target, rl.Vector2(0, 0), 0, rl.WHITE)
     else:
-      self._draw_status(map_rect)
+      self._draw_loading(map_rect)
+
+    stop_distance = self._get_stop_line_distance()
+    if stop_distance is not None:
+      target_label = self._stop_target_label(stop_distance.get("target_kind"))
+      state = stop_distance.get("state")
+      if state == "passed":
+        distance_label = f"{target_label} PASSED"
+      else:
+        distance_label = (
+          f"{target_label} {self._format_stop_distance(stop_distance.get('distance_m', 0.0))}"
+        )
+      strip = rl.Rectangle(map_rect.x, map_rect.y, map_rect.width, 29)
+      rl.draw_rectangle_rec(strip, rl.Color(7, 13, 18, 230))
+      gui_label(
+        rl.Rectangle(strip.x + 9, strip.y + 4, strip.width - 18, 22),
+        distance_label, 18, self._accent, FontWeight.BOLD,
+        alignment_vertical=TextAlignmentVertical.TOP,
+      )
+
     if self.routing:
       seconds = max(0, instruction.timeRemaining)
       remaining = max(0, instruction.distanceRemaining)
