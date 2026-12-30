@@ -259,6 +259,9 @@ class StopFeatureWorker:
       if self._closed or epoch != self._epoch:
         return
       published_at = time.monotonic()
+      self.mem_params.put("OsmStopMapStatus", json.dumps({
+        "state": "ready", "timestamp": published_at,
+      }).encode(), block=True)
       self.mem_params.put(
         "OsmStopFeatures",
         json.dumps({
@@ -364,6 +367,9 @@ class StopFeatureWorker:
         with self._condition:
           still_current = epoch == self._epoch and not self._closed
         if still_current:
+          self.mem_params.put("OsmStopMapStatus", json.dumps({
+            "state": "loading_osm", "timestamp": time.monotonic(),
+          }).encode(), block=True)
           self.mem_params.remove("OsmStopFeatures")
           self.mem_params.remove("OsmStopLineDistance")
         self._close_renderer()
@@ -392,6 +398,9 @@ class MapsD:
     self._last_gps_diag_log = 0.0
     self._last_gps_success_log = 0.0
     self._gps_status = "not checked"
+    self.mem_params.put("OsmStopMapStatus", json.dumps({
+      "state": "waiting_gps", "timestamp": time.monotonic(),
+    }).encode(), block=True)
 
     self.blank_image = np.zeros((SIZE, SIZE), dtype=np.uint8)
 
@@ -556,6 +565,9 @@ class MapsD:
           "mapsd: no usable GPS; clearing map and stop overlay: %s route_points=%d",
           self._gps_status, len(self.route),
         )
+      self.mem_params.put("OsmStopMapStatus", json.dumps({
+        "state": "waiting_gps", "timestamp": now,
+      }).encode(), block=True)
       self.stop_worker.clear()
       self.renderer_worker.clear()
       return self.renderer_worker.get_frame()
@@ -573,6 +585,18 @@ class MapsD:
         gps_source, self._gps_status, len(self.route), longitude, latitude,
         bearing, speed_mps,
       )
+
+    # Show the loading indicator until the first successful OSM stop-data query.
+    # The worker changes this to ready after its database-backed lookup completes.
+    current_status = self.mem_params.get("OsmStopMapStatus")
+    try:
+      status_payload = json.loads(current_status) if current_status else {}
+    except (TypeError, ValueError):
+      status_payload = {}
+    if status_payload.get("state") != "ready":
+      self.mem_params.put("OsmStopMapStatus", json.dumps({
+        "state": "loading_osm", "timestamp": now,
+      }).encode(), block=True)
 
     # Stop-feature lookup runs independently; expensive road projection never
     # blocks this 20 Hz map-frame loop.
