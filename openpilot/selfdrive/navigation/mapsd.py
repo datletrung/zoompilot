@@ -50,6 +50,10 @@ class MapRenderWorker:
     # Replace pending work with the newest state; never accumulate old frames.
     with self._condition:
       if not self._closed:
+        if not self._gps_active:
+          self.mem_params.put("OsmStopMapStatus", json.dumps({
+            "state": "loading_osm", "timestamp": time.monotonic(),
+          }).encode(), block=True)
         self._gps_active = True
         self._pending = (self._epoch, snapshot)
         self._condition.notify()
@@ -590,18 +594,6 @@ class MapsD:
         gps_source, self._gps_status, len(self.route), longitude, latitude,
         bearing, speed_mps,
       )
-
-    # Show the loading indicator until the first successful OSM stop-data query.
-    # The worker changes this to ready after its database-backed lookup completes.
-    current_status = self.mem_params.get("OsmStopMapStatus")
-    try:
-      status_payload = json.loads(current_status) if current_status else {}
-    except (TypeError, ValueError):
-      status_payload = {}
-    if status_payload.get("state") != "ready":
-      self.mem_params.put("OsmStopMapStatus", json.dumps({
-        "state": "loading_osm", "timestamp": now,
-      }).encode(), block=True)
 
     # Stop-feature lookup runs independently; expensive road projection never
     # blocks this 20 Hz map-frame loop.
