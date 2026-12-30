@@ -49,6 +49,9 @@ MODEL_STOP_PROJECTION_AFTER_TOLERANCE = 40.0
 MODEL_CURVE_LATERAL_ACCEL_THRESHOLD = 1.0
 MODEL_CURVE_CHECK_LOOKAHEAD = 3.5
 
+# Once Map Stop has engaged, tolerate brief model stop-intent dropouts.
+MAP_STOP_DISENGAGE_DELAY = 0.5
+
 
 class RedLightAssist:
   def __init__(self, dt=0.05):
@@ -59,6 +62,7 @@ class RedLightAssist:
     self.started_target = None
     self.map_target_tracker = StopTargetTracker()
     self.map_target_tracker_time = 0.0
+    self.disengage_timer = 0.0
 
   def reset(self):
     self.active = False
@@ -67,6 +71,7 @@ class RedLightAssist:
     self.started_target = None
     self.map_target_tracker.reset()
     self.map_target_tracker_time = 0.0
+    self.disengage_timer = 0.0
 
   def is_assisting(self, model_accel, output_accel):
     """True only while Map Stop Assist actually adds braking beyond the model request."""
@@ -270,7 +275,7 @@ class RedLightAssist:
             try:
               line_distance = float(feature.get("distance_m"))
               line_lateral = abs(float(feature.get("lateral_m", 0.0)))
-            except (TypeError, ValueError, AttributeError):
+            except (TypeError, ValueError, OverflowError, AttributeError):
               continue
             if (feature.get("kind") == "stop_line"
                 and np.isfinite(line_distance) and np.isfinite(line_lateral)
@@ -367,6 +372,7 @@ class RedLightAssist:
     """Release map braking immediately while retaining the distance estimate."""
     self.active = False
     self.a_out = 0.0
+    self.disengage_timer = 0.0
 
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
              map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL,
@@ -377,8 +383,7 @@ class RedLightAssist:
     """Apply map braking only while the current model trajectory predicts this stop.
 
     The stop-target tracker is a distance estimator: it dead-reckons from vehicle speed
-    between map samples and uses fresh map distances as measurement corrections. It does
-    not latch the braking request.
+    between map samples and uses fresh map distances as measurement corrections.
     """
     if reset_state or not np.isfinite(v_ego) or not np.isfinite(a_model):
       self.reset()
@@ -441,8 +446,8 @@ class RedLightAssist:
       min_model_decel, MODEL_SLOWING_MIN_DECEL_MIN, MODEL_SLOWING_MIN_DECEL_MAX,
     ))
 
-    # The model trajectory is the stop-intent signal; the tracked map distance anchors
-    # its predicted stopping point and supplies the continuously updated brake distance.
+    # The model trajectory remains the activation signal. Once active, briefly
+    # tolerate stop-intent dropouts while continuing to track required braking.
     stop_intent = (
       mapped_stop is not None
       and self.model_predicts_stop_at_target(
@@ -450,7 +455,7 @@ class RedLightAssist:
       )
     )
     distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
-    required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if stop_intent else 0.0
+    required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if mapped_stop is not None else 0.0
     map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
 
     # The start limit applies once per target, so a one-frame prediction dropout
@@ -463,11 +468,20 @@ class RedLightAssist:
         else:
           self.started_target = target
 
-    # No braking latch: this frame's model prediction either requests Map Stop or it
-    # does not. A missing/changed prediction returns control to the model immediately.
-    self.active = map_stop_requested
-    if not map_stop_requested:
-      self.a_out = 0.0
+    if map_stop_requested:
+      self.disengage_timer = 0.0
+      self.active = True
+    elif self.active and mapped_stop is not None:
+      self.disengage_timer += max(0.0, float(self.dt))
+      if self.disengage_timer < MAP_STOP_DISENGAGE_DELAY:
+        # Keep the assist engaged for the debounce window. Recalculate braking
+        # from the moving target distance rather than freezing the previous output.
+        self.a_out = float(max(ACCEL_MIN, -required_decel))
+        return min(a_model, self.a_out)
+      self._release_assist()
+      return a_model
+    else:
+      self._release_assist()
       return a_model
 
     self.a_out = float(max(ACCEL_MIN, -required_decel))
