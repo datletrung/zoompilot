@@ -152,41 +152,10 @@ class MapStopDistanceRenderer(Widget):
     ) else None
     self._update_target_fade(visible_target)
 
-  def _render(self, rect: rl.Rectangle):
-    target = self._target
-    alpha = self._target_alpha
-    if target is None or alpha <= 0.0:
-      return
-
-    # Small, borderless HUD cue, sized similarly to the Chestnut status icon.
-    scale = max(0.75, min(rect.width / 1920.0, 1.0))
+  def _draw_traffic_light(self, x, y, scale, alpha, colored):
+    """Draw the compact Map Stop traffic-light status icon."""
     icon_w = 30.0 * scale
     icon_h = 36.0 * scale
-    gap = 12.0 * scale
-
-    if target["state"] == "at_line":
-      distance_text = "AT LINE"
-    else:
-      distance_text = format_stop_distance(target["distance_m"], ui_state.is_metric)
-
-    color_state = stop_target_text_color(target["state"], self._assist_active)
-    if color_state == "green":
-      distance_color = rl.fade(rl.Color(0x80, 0xd8, 0xa6, 0xff), alpha)
-    elif color_state == "amber":
-      distance_color = rl.fade(rl.Color(255, 198, 92, 255), alpha)
-    else:
-      distance_color = rl.fade(rl.WHITE, alpha)
-
-    text_size = int(36 * scale)
-    text_measure = measure_text_cached(self._font_bold, distance_text, text_size)
-    total_width = icon_w + gap + text_measure.x
-
-    # Stack Map Stop directly above the Chestnut GPU status icon.
-    # The GPU icon is 36 px tall and anchored 10 px above the bottom edge.
-    x = rect.x + 14.0
-    y = rect.y + rect.height - 10.0 - 36.0 - 8.0 * scale - icon_h
-
-    # Compact traffic-light housing: black face, thin light outline, no stem.
     lamp_radius = 4.0 * scale
     lamp_x = x + icon_w / 2.0
     housing_w = 20.0 * scale
@@ -195,10 +164,10 @@ class MapStopDistanceRenderer(Widget):
     housing_y = y + 1.0 * scale
     border = 1.5 * scale
 
-    housing = rl.Rectangle(housing_x, housing_y, housing_w, housing_h)
-    rl.draw_rectangle_rec(housing, rl.fade(rl.Color(0, 0, 0, 255), alpha))
-
-    # Draw the outline as four thin rectangles for consistent raylib bindings.
+    rl.draw_rectangle_rec(
+      rl.Rectangle(housing_x, housing_y, housing_w, housing_h),
+      rl.fade(rl.Color(0, 0, 0, 255), alpha),
+    )
     outline = rl.fade(rl.Color(205, 210, 218, 255), alpha)
     rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y, housing_w, border), outline)
     rl.draw_rectangle_rec(rl.Rectangle(housing_x, housing_y + housing_h - border,
@@ -207,23 +176,89 @@ class MapStopDistanceRenderer(Widget):
     rl.draw_rectangle_rec(rl.Rectangle(housing_x + housing_w - border, housing_y,
                                        border, housing_h), outline)
 
-    lamp_colors = tuple(rl.fade(color, alpha) for color in (
-      rl.Color(235, 82, 82, 255),
-      rl.Color(245, 190, 72, 255),
-      rl.Color(90, 190, 125, 255),
-    ))
-    lamp_spacing = 10.0 * scale
-    for i, color in enumerate(lamp_colors):
-      lamp_y = housing_y + 7.0 * scale + i * lamp_spacing
-      rl.draw_circle_v(rl.Vector2(lamp_x, lamp_y), lamp_radius, color)
+    if colored:
+      colors = (
+        rl.Color(235, 82, 82, 255),
+        rl.Color(245, 190, 72, 255),
+        rl.Color(90, 190, 125, 255),
+      )
+    else:
+      gray = rl.Color(155, 162, 170, 255)
+      colors = (gray, gray, gray)
 
-    text_y = y + (icon_h - text_measure.y) / 2.0
-    rl.draw_text_ex(
-      self._font_bold,
-      distance_text,
-      rl.Vector2(x + icon_w + gap, text_y),
-      text_size,
-      0,
-      distance_color,
-    )
+    for i, color in enumerate(colors):
+      lamp_y = housing_y + 7.0 * scale + i * 10.0 * scale
+      rl.draw_circle_v(
+        rl.Vector2(lamp_x, lamp_y), lamp_radius, rl.fade(color, alpha),
+      )
 
+  def _read_map_status(self):
+    try:
+      raw = self._mem_params.get("OsmStopMapStatus")
+      if not raw:
+        return "waiting_gps", 0.0
+      payload = json.loads(raw)
+      state = payload.get("state", "waiting_gps")
+      timestamp = float(payload.get("timestamp", 0.0))
+      if state not in ("waiting_gps", "loading_osm", "ready"):
+        state = "waiting_gps"
+      return state, timestamp
+    except (TypeError, ValueError, AttributeError, OverflowError):
+      return "waiting_gps", 0.0
+
+  def _render(self, rect: rl.Rectangle):
+    target = self._target
+    target_alpha = self._target_alpha
+    status, status_timestamp = self._read_map_status()
+
+    # Keep the icon in the same compact position above the Chestnut GPU icon.
+    scale = max(0.75, min(rect.width / 1920.0, 1.0))
+    icon_h = 36.0 * scale
+    x = rect.x + 14.0
+    y = rect.y + rect.height - 10.0 - 36.0 - 8.0 * scale - icon_h
+
+    if target is not None and target_alpha > 0.0:
+      # A real mapped stop target takes priority over the transient readiness cue.
+      self._draw_traffic_light(x, y, scale, target_alpha, colored=True)
+
+      if target["state"] == "at_line":
+        distance_text = "AT LINE"
+      else:
+        distance_text = format_stop_distance(target["distance_m"], ui_state.is_metric)
+
+      color_state = stop_target_text_color(target["state"], self._assist_active)
+      if color_state == "green":
+        distance_color = rl.fade(rl.Color(0x80, 0xd8, 0xa6, 0xff), target_alpha)
+      elif color_state == "amber":
+        distance_color = rl.fade(rl.Color(255, 198, 92, 255), target_alpha)
+      else:
+        distance_color = rl.fade(rl.WHITE, target_alpha)
+
+      icon_w = 30.0 * scale
+      gap = 12.0 * scale
+      text_size = int(36 * scale)
+      text_measure = measure_text_cached(self._font_bold, distance_text, text_size)
+      text_y = y + (icon_h - text_measure.y) / 2.0
+      rl.draw_text_ex(
+        self._font_bold,
+        distance_text,
+        rl.Vector2(x + icon_w + gap, text_y),
+        text_size,
+        0,
+        distance_color,
+      )
+      return
+
+    if status == "waiting_gps":
+      # Pulse gently while waiting for the first usable GPS fix.
+      pulse = 0.25 + 0.65 * (0.5 + 0.5 * math.sin(rl.get_time() * 2.0 * math.pi * 1.2))
+      self._draw_traffic_light(x, y, scale, pulse, colored=False)
+    elif status == "loading_osm":
+      # Database initialization/query is in progress: steady gray icon.
+      self._draw_traffic_light(x, y, scale, 0.9, colored=False)
+    elif status == "ready":
+      # Brief colored confirmation, then disappear unless a real target is nearby.
+      elapsed = max(0.0, time.monotonic() - status_timestamp)
+      alpha = max(0.0, 1.0 - elapsed / STOP_TARGET_FADE_OUT_SECONDS)
+      if alpha > 0.0:
+        self._draw_traffic_light(x, y, scale, alpha, colored=True)
