@@ -434,8 +434,8 @@ class TestLatchedMapTarget:
     assert ("traffic_signals", 7) in rla.map_target_tracker.completed_keys
 
 
-@pytest.mark.parametrize("distance, expected", [(80.0, True), (50.0, False)])
-def test_start_decel_limit_and_reengage(distance, expected):
+@pytest.mark.parametrize("distance", [80.0, 50.0])
+def test_new_target_can_start_when_required_decel_exceeds_three_mps2(distance):
   v = 18.0
   times = np.asarray(ModelConstants.T_IDXS)
   decel = v ** 2 / (2 * (distance - 15.0))
@@ -445,5 +445,7 @@ def test_start_decel_limit_and_reengage(distance, expected):
   features = [{"kind": "traffic_signals", "id": 1, "distance_m": distance, "lateral_m": 0.0}]
   assist = RedLightAssist()
   assist.update(model, v, -1.0, False, False, map_features=features)
-  assert assist.active is expected
+  assert assist.active
+  if distance == 50.0:
+    assert assist.a_out == pytest.approx(-RED_LIGHT_A_MAX)
 
