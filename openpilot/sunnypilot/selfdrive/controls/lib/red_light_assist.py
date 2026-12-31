@@ -17,8 +17,6 @@ RED_LIGHT_BUFFER = 15.0
 # interface's current PID acceleration limits again before commanding actuators.
 RED_LIGHT_A_MAX = abs(ACCEL_MIN)
 RED_LIGHT_A_MIN = 0.3
-# Don't *start* assisting a stop that needs more than this (late yellow: carry on).
-RED_LIGHT_START_A_MAX = 3.0
 V_MIN = 6.0
 MAP_STOP_LATERAL_TOLERANCE = 12.0
 MAP_STOP_MAX_DISTANCE = 250.0
@@ -59,7 +57,6 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
-    self.started_target = None
     self.map_target_tracker = StopTargetTracker()
     self.map_target_tracker_time = 0.0
     self.disengage_timer = 0.0
@@ -457,16 +454,6 @@ class RedLightAssist:
     distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
     required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if mapped_stop is not None else 0.0
     map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
-
-    # The start limit applies once per target, so a one-frame prediction dropout
-    # partway through a hard stop can't lock the assist out.
-    if map_stop_requested:
-      target = (tracked_map_target["target_kind"], tracked_map_target["target_id"])
-      if target != self.started_target:
-        if required_decel > RED_LIGHT_START_A_MAX:
-          map_stop_requested = False
-        else:
-          self.started_target = target
 
     if map_stop_requested:
       self.disengage_timer = 0.0
