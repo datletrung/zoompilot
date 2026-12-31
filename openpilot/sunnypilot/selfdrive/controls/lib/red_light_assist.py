@@ -65,7 +65,6 @@ class RedLightAssist:
     self.active = False
     self.a_out = 0.0
     self.last_map_confirmed = False
-    self.started_target = None
     self.map_target_tracker.reset()
     self.map_target_tracker_time = 0.0
     self.disengage_timer = 0.0
