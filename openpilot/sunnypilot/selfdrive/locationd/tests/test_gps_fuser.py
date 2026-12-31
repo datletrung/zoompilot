@@ -6,8 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 """
 import math
 from types import SimpleNamespace
+from unittest import mock
 
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.selfdrive.locationd import gps_fuser
 from openpilot.sunnypilot.selfdrive.locationd.gps_fuser import (
   EARTH_RADIUS, GPS_LATENCY, GpsFuser, gps_horizontal_accuracy,
 )
@@ -94,7 +96,7 @@ class TestGpsFuser(OpenpilotTestCase):
   def test_stale_gps_invalidates_fused_output(self):
     f = GpsFuser()
     t = self.drive(f, 20)
-    for _ in range(100):
+    for _ in range(1220):  # 61 s
       t = round(t + 0.05, 2)
       f.predict(t, 0.0, 0.0)
     self.assertFalse(f.valid)
@@ -142,3 +144,89 @@ class TestGpsFuser(OpenpilotTestCase):
       t = round(t + 0.05, 2)
       f.predict(t, 30.0, 0.0)
     self.assertFalse(f.valid)
+
+  def test_dead_reckons_through_short_outage(self):
+    f = GpsFuser()
+    t = self.drive(f, 20)
+    for _ in range(200):  # 10 s
+      t = round(t + 0.05, 2)
+      f.predict(t, 30.0, 0.0)
+    self.assertTrue(f.valid)
+
+  def test_fix_newer_than_motion_stays_valid(self):
+    f = GpsFuser()
+    t = self.drive(f, 20)
+    self.assertTrue(f.update_gps(t + 0.01, fix(0.0, 30.0 * (t + 0.01 - LATENCY)), LATENCY))
+    self.assertTrue(f.valid)
+
+  def test_one_bad_motion_sample_recovers_immediately(self):
+    f = GpsFuser()
+    t = self.drive(f, 20)
+    f.predict(t + 0.05, 30.0, 0.0, valid=False)
+    f.predict(t + 0.10, 30.0, 0.0)
+    self.assertTrue(f.valid)
+
+  def test_reset_without_bearing_does_not_double_count_yaw(self):
+    f = GpsFuser()
+    for i in range(1, 61):
+      f.predict(i * 0.05, 4.0, 0.4)
+      if i == 1:
+        f.update_gps(0.05, fix(0.0, 0.0, speed=30.0), 0.0)
+    before = f.heading
+    f._reset_from_fix(3.0 - LATENCY, fix(0.0, 0.0, speed=4.0), 5.0, 0.0, False)
+    self.assertAlmostEqual(f.heading, before, delta=math.radians(1.5))
+
+  def test_main_seeds_position_and_keeps_raw_fallback(self):
+    now = [100.0]
+    sent = []
+
+    class Stop(Exception):
+      pass
+
+    class FakeSubMaster:
+      def __init__(self, services, poll):
+        self.data = {s: SimpleNamespace() for s in services}
+        self.data['carState'] = SimpleNamespace(vEgo=30.0)
+        self.data['deviceMotion'] = SimpleNamespace(angularVelocityDevice=SimpleNamespace(x=0.0, y=0.0, z=0.0))
+        self.data['gpsLocation'] = fix(0.0, 0.0)
+        self.valid = dict.fromkeys(services, True)
+        self.alive = dict.fromkeys(services, True)
+        self.updated = dict.fromkeys(services, False)
+        self.logMonoTime = dict.fromkeys(services, 0)
+        self.frame = 0
+
+      def __getitem__(self, s):
+        return self.data[s]
+
+      def update(self):
+        self.frame += 1
+        now[0] += 0.05
+        motion_alive = self.frame <= 100
+        self.alive['deviceMotion'] = motion_alive
+        if motion_alive:
+          self.logMonoTime['deviceMotion'] = int(now[0] * 1e9)
+        self.updated['gpsLocation'] = self.frame % 20 == 0
+        if self.updated['gpsLocation']:
+          self.logMonoTime['gpsLocation'] = int(now[0] * 1e9)
+          self.data['gpsLocation'] = fix(0.0, 30.0 * (now[0] - 100.0 - LATENCY))
+
+    def send(_, msg):
+      sent.append((msg.valid, msg.gpsLocationSP.gpsOK, msg.gpsLocationSP.fused))
+      if len(sent) == 200:
+        raise Stop
+
+    def new_message(_, valid):
+      return SimpleNamespace(valid=valid, gpsLocationSP=SimpleNamespace())
+
+    params = mock.MagicMock()
+    with mock.patch.object(gps_fuser, 'messaging', SimpleNamespace(
+           SubMaster=FakeSubMaster, PubMaster=lambda _: SimpleNamespace(send=lambda s, m: send(s, m)), new_message=new_message)), \
+         mock.patch.object(gps_fuser, 'Params', lambda: params), \
+         mock.patch.object(gps_fuser, 'get_gps_location_service', lambda _: 'gpsLocation'), \
+         mock.patch.object(gps_fuser.time, 'monotonic', lambda: now[0]):
+      with self.assertRaises(Stop):
+        gps_fuser.main()
+
+    params.put.assert_called()
+    self.assertEqual(sent[99], (True, True, True))
+    self.assertEqual(sent[-1], (True, True, False))

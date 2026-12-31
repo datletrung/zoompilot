@@ -28,7 +28,7 @@ MAX_POS_STD = 50.0  # m
 MIN_BEARING_SPEED = 5.0  # m/s
 MAX_BEARING_ACCURACY = 10.0  # deg
 GPS_TIMEOUT = 2.0  # s; raw GPS pass-through freshness
-MAX_FUSED_GPS_AGE = 3.0  # s; stop advertising dead reckoning after GPS goes stale
+MAX_FUSED_GPS_AGE = 60.0  # s; hard cap on dead reckoning, MAX_POS_STD usually trips first
 MAX_MOTION_AGE = 0.25  # s; 20 Hz motion input freshness
 MAX_MOTION_GAP = 1.0  # s; longer gaps cannot be safely integrated
 HISTORY_SIZE = 80  # 4 s at deviceMotion's 20 Hz
@@ -39,6 +39,7 @@ RECOVERY_RESIDUAL_TOLERANCE = 15.0  # m
 HEADING_PROCESS_NOISE = 1e-4  # rad^2/s; conservative gyro/calibration allowance
 POSITION_DRIFT_FRACTION = 0.03
 UNKNOWN_MOTION_SPEED = 45.0  # m/s upper-bound uncertainty growth during a motion gap
+SEED_INTERVAL = 60.0  # s
 
 
 def wrap(a: float) -> float:
@@ -94,7 +95,8 @@ class GpsFuser:
       and self.pos_var < MAX_POS_STD ** 2
       and self.t is not None
       and self.last_gps_t is not None
-      and 0.0 <= self.t - self.last_gps_t <= MAX_FUSED_GPS_AGE
+      # a fix can be stamped slightly after the latest motion sample
+      and -MAX_MOTION_AGE <= self.t - self.last_gps_t <= MAX_FUSED_GPS_AGE
       and self.last_motion_t is not None
       and 0.0 <= self.t - self.last_motion_t <= MAX_MOTION_AGE
       and not self.motion_gap
@@ -158,8 +160,7 @@ class GpsFuser:
       return
     self.t = t
     if not valid or not math.isfinite(speed) or not math.isfinite(yaw_rate):
-      self.motion_gap = True
-      self.motion_gap_end_t = t
+      # skip the sample: valid expires by age, and a long outage is caught by dt below
       return
 
     if self.last_motion_t is None:
@@ -207,6 +208,11 @@ class GpsFuser:
     if bearing_ok:
       self.heading = bearing
       self.heading_var = math.radians(float(gps.bearingAccuracyDeg)) ** 2
+    else:
+      # rewind to fix time, otherwise the replay applies the yaw since fix_t twice
+      then_heading = self._state_at(fix_t)[2]
+      if math.isfinite(then_heading):
+        self.heading = then_heading
     gap_end_t = self.motion_gap_end_t
     self.motion_gap = False
     self.motion_gap_end_t = None
@@ -369,15 +375,17 @@ def main():
       and sm.alive[gps_service]
       and gps.hasFix
       and gps_t > 0.0
-      and motion_t >= gps_t
-      and motion_t - gps_t <= GPS_TIMEOUT
+      # age against the clock: motion_t freezes if deviceMotion stops
+      and 0.0 <= time.monotonic() - gps_t <= GPS_TIMEOUT
       and gps_horizontal_accuracy(gps) < MAX_GPS_ACCURACY
     )
-    msg = messaging.new_message('gpsLocationSP', valid=fuser.valid or gps_ok)
+    # fuser time only advances with motion samples, so also check them against the clock
+    fused = fuser.valid and time.monotonic() - motion_t <= MAX_MOTION_AGE
+    msg = messaging.new_message('gpsLocationSP', valid=fused or gps_ok)
     out = msg.gpsLocationSP
     out.gpsOK = gps_ok
-    out.fused = fuser.valid
-    if fuser.valid:
+    out.fused = fused
+    if fused:
       out.hasFix = True
       out.latitude, out.longitude = fuser.lat, fuser.lon
       out.bearingDeg = math.degrees(fuser.heading) % 360.0
@@ -392,7 +400,7 @@ def main():
       out.speed = gps.speed
     pm.send('gpsLocationSP', msg)
 
-    if fuser.valid and time.monotonic() - last_seed > SEED_INTERVAL:
+    if fused and time.monotonic() - last_seed > SEED_INTERVAL:
       params.put("LastGPSPositionFused", json.dumps({"latitude": fuser.lat, "longitude": fuser.lon}))
       last_seed = time.monotonic()
 
