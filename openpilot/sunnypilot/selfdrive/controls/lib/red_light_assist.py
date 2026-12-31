@@ -7,6 +7,8 @@ target. A positive model acceleration prediction releases the assist immediately
 """
 import numpy as np
 
+from openpilot.common.swaglog import cloudlog
+
 from opendbc.car.interfaces import ACCEL_MIN
 from openpilot.selfdrive.navigation.stop_path import StopTargetTracker
 
@@ -17,7 +19,13 @@ RED_LIGHT_BUFFER = 15.0
 # interface's current PID acceleration limits again before commanding actuators.
 RED_LIGHT_A_MAX = abs(ACCEL_MIN)
 RED_LIGHT_A_MIN = 0.3
-V_MIN = 6.0
+RED_LIGHT_MIN_ENGAGE_SPEED = 3.0
+RED_LIGHT_MIN_HOLD_SPEED = 0.5
+RED_LIGHT_MIN_MODEL_DECEL = 0.5
+RED_LIGHT_STOP_LINE_BUFFER = 10.0
+RED_LIGHT_TRAFFIC_SIGNAL_BUFFER = 20.0
+RED_LIGHT_NEAR_TARGET_DISTANCE = 3.0
+V_MIN = RED_LIGHT_MIN_ENGAGE_SPEED
 MAP_STOP_LATERAL_TOLERANCE = 12.0
 MAP_STOP_MAX_DISTANCE = 250.0
 
@@ -30,9 +38,9 @@ MODEL_SLOWING_MIN_DECEL_MAX = 2.5
 MODEL_ACCEL_RELEASE_MIN = 0.05
 MODEL_ACCEL_RELEASE_SPEED_DELTA = 0.3
 ASSIST_OUTPUT_EPSILON = 0.01
-MAP_STOP_LINE_BUFFER = 5.0
-MAP_TRAFFIC_SIGNAL_BUFFER = 15.0
-MAP_STOP_MIN_SPEED_MPS = 6.0
+MAP_STOP_LINE_BUFFER = RED_LIGHT_STOP_LINE_BUFFER
+MAP_TRAFFIC_SIGNAL_BUFFER = RED_LIGHT_TRAFFIC_SIGNAL_BUFFER
+MAP_STOP_MIN_SPEED_MPS = RED_LIGHT_MIN_ENGAGE_SPEED
 MAP_SIGNAL_STOP_LINE_SWITCH_MARGIN = 30.0
 # A lead farther than this past the mapped stop does not veto the assist.
 LEAD_PAST_STOP_MARGIN = 5.0
@@ -60,6 +68,12 @@ class RedLightAssist:
     self.map_target_tracker = StopTargetTracker()
     self.map_target_tracker_time = 0.0
     self.disengage_timer = 0.0
+    self.rejection_reason = None
+
+  def _set_rejection_reason(self, reason):
+    if reason != self.rejection_reason:
+      self.rejection_reason = reason
+      cloudlog.info(f"RedLightAssist rejection reason: {reason or 'none'}")
 
   def reset(self):
     self.active = False
@@ -68,6 +82,7 @@ class RedLightAssist:
     self.map_target_tracker.reset()
     self.map_target_tracker_time = 0.0
     self.disengage_timer = 0.0
+    self._set_rejection_reason(None)
 
   def is_assisting(self, model_accel, output_accel):
     """True only while Map Stop Assist actually adds braking beyond the model request."""
@@ -186,63 +201,69 @@ class RedLightAssist:
     return float(np.max(lateral_acceleration[mask])) if np.any(mask) else 0.0
 
   @classmethod
-  def model_predicts_stop_at_target(cls, model, v_ego, target_distance,
-                                    min_model_decel=MODEL_SLOWING_MIN_DECEL,
-                                    min_speed=MAP_STOP_MIN_SPEED_MPS):
+  def _model_stop_intent(cls, model, v_ego, target_distance, min_speed):
     """Recognize a stop at the mapped line, not a generic curve-related slowdown."""
     try:
       target_distance = float(target_distance)
-      min_model_decel = float(min_model_decel)
       v_ego = float(v_ego)
       velocity = np.asarray(model.velocity.x, dtype=float)
       times = np.asarray(ModelConstants.T_IDXS, dtype=float)
       position = np.asarray(model.position.x, dtype=float)
     except (TypeError, ValueError, OverflowError, AttributeError):
-      return False
+      return False, "position_mismatch"
 
     n = min(len(velocity), len(times), len(position))
     if (n < 5 or not np.isfinite(target_distance) or not np.isfinite(v_ego)
         or v_ego < min_speed):
-      return False
+      return False, "position_mismatch"
     velocity, times, position = velocity[:n], times[:n], position[:n]
     if (not np.all(np.isfinite(velocity)) or not np.all(np.isfinite(times))
         or not np.all(np.isfinite(position)) or np.any(velocity < 0.0)
         or np.any(np.diff(times) <= 0.0)):
-      return False
+      return False, "position_mismatch"
 
     # model.action.shouldStop is a standstill/hold decision, not an early signal
     # that the model intends to stop at this mapped target. Stop intent must come
     # from the predicted velocity and position trajectory.
     target_position = max(0.0, target_distance)
     predicted_stop_position = cls._model_stop_position(model, velocity, times)
+    before_tolerance = max(MODEL_STOP_PROJECTION_BEFORE_TOLERANCE, v_ego)
+    after_tolerance = max(MODEL_STOP_PROJECTION_AFTER_TOLERANCE, v_ego * 2.0)
     if predicted_stop_position is not None:
       delta = predicted_stop_position - target_position
-      before_tolerance = max(MODEL_STOP_BEFORE_LINE_TOLERANCE, v_ego * 0.75)
-      after_tolerance = max(MODEL_STOP_AFTER_LINE_TOLERANCE, v_ego * 1.5)
-      return -before_tolerance <= delta <= after_tolerance
+      if -before_tolerance <= delta <= after_tolerance:
+        return True, None
+      # A stable stop elsewhere falls through to projected-stop matching.
 
     deceleration = cls.model_predicted_deceleration(velocity, v_ego, min_speed)
-    if deceleration < min_model_decel:
-      return False
+    if deceleration < RED_LIGHT_MIN_MODEL_DECEL:
+      return False, "low_decel"
 
     windows = cls._model_speed_windows(velocity, v_ego, min_speed)
     if windows is None:
-      return False
+      return False, "position_mismatch"
     _, future_speed, _ = windows
     late = (times >= MODEL_SLOWING_LATE_WINDOW_START) & (times <= MODEL_SLOWING_LOOKAHEAD)
     future_time = float(np.median(times[late]))
     future_position = float(np.interp(future_time, times, position))
     projected_stop_position = future_position + future_speed ** 2 / (2.0 * deceleration)
     delta = projected_stop_position - target_position
-    before_tolerance = max(MODEL_STOP_PROJECTION_BEFORE_TOLERANCE, v_ego)
-    after_tolerance = max(MODEL_STOP_PROJECTION_AFTER_TOLERANCE, v_ego * 2.0)
     if not (-before_tolerance <= delta <= after_tolerance):
-      return False
+      return False, "position_mismatch"
 
     # Generic deceleration plus a curved path is ambiguous. Reject this fallback
     # when the predicted path needs meaningful lateral acceleration.
     lateral_acceleration = cls._max_predicted_lateral_acceleration(model, velocity, times)
-    return lateral_acceleration <= MODEL_CURVE_LATERAL_ACCEL_THRESHOLD
+    if lateral_acceleration > MODEL_CURVE_LATERAL_ACCEL_THRESHOLD:
+      return False, "curve"
+    return True, None
+
+  @classmethod
+  def model_predicts_stop_at_target(cls, model, v_ego, target_distance,
+                                    min_model_decel=RED_LIGHT_MIN_MODEL_DECEL,
+                                    min_speed=RED_LIGHT_MIN_ENGAGE_SPEED):
+    """Return whether the model predicts a stop at the mapped target."""
+    return cls._model_stop_intent(model, v_ego, target_distance, min_speed)[0]
 
   @staticmethod
   def _map_stop_distance(map_features, map_stop_target=None,
@@ -371,105 +392,84 @@ class RedLightAssist:
     self.disengage_timer = 0.0
 
   def update(self, model, v_ego, a_model, lead_present, reset_state, map_features=None,
-             map_stop_target=None, min_model_decel=MODEL_SLOWING_MIN_DECEL,
-             min_speed=MAP_STOP_MIN_SPEED_MPS,
-             stop_line_buffer=MAP_STOP_LINE_BUFFER,
-             traffic_signal_buffer=MAP_TRAFFIC_SIGNAL_BUFFER,
-             lead_distance=None):
-    """Apply map braking only while the current model trajectory predicts this stop.
-
-    The stop-target tracker is a distance estimator: it dead-reckons from vehicle speed
-    between map samples and uses fresh map distances as measurement corrections.
-    """
+             map_stop_target=None, lead_distance=None):
+    """Apply map braking only while the model predicts a stop at the mapped target."""
     if reset_state or not np.isfinite(v_ego) or not np.isfinite(a_model):
       self.reset()
       return a_model
 
-    try:
-      min_speed = float(min_speed)
-      if not np.isfinite(min_speed):
-        min_speed = MAP_STOP_MIN_SPEED_MPS
-    except (TypeError, ValueError, OverflowError):
-      min_speed = MAP_STOP_MIN_SPEED_MPS
-    min_speed = float(np.clip(min_speed, 3.0, 12.0))
-    try:
-      stop_line_buffer = float(stop_line_buffer)
-      if not np.isfinite(stop_line_buffer):
-        stop_line_buffer = MAP_STOP_LINE_BUFFER
-    except (TypeError, ValueError, OverflowError):
-      stop_line_buffer = MAP_STOP_LINE_BUFFER
-    stop_line_buffer = float(np.clip(stop_line_buffer, 0.0, 30.0))
-    try:
-      traffic_signal_buffer = float(traffic_signal_buffer)
-      if not np.isfinite(traffic_signal_buffer):
-        traffic_signal_buffer = MAP_TRAFFIC_SIGNAL_BUFFER
-    except (TypeError, ValueError, OverflowError):
-      traffic_signal_buffer = MAP_TRAFFIC_SIGNAL_BUFFER
-    traffic_signal_buffer = float(np.clip(traffic_signal_buffer, 0.0, 30.0))
-
-    tracked_map_target = self._track_map_stop_target(
-      map_features, map_stop_target, v_ego,
-    )
+    tracked_map_target = self._track_map_stop_target(map_features, map_stop_target, v_ego)
     mapped_stop, self.last_map_confirmed, mapped_buffer = self._map_stop_distance(
-      [], tracked_map_target, stop_line_buffer, traffic_signal_buffer,
+      [], tracked_map_target, MAP_STOP_LINE_BUFFER, MAP_TRAFFIC_SIGNAL_BUFFER,
     )
-
-    # A lead at or short of the stop belongs to the normal lead planner. One well past
-    # it (already through the intersection) must not cancel our own stop. The assist
-    # only takes min(), so it never weakens lead braking.
     lead_past_stop = (mapped_stop is not None and lead_distance is not None
                       and np.isfinite(lead_distance)
                       and lead_distance > mapped_stop + LEAD_PAST_STOP_MARGIN)
-    if (lead_present and not lead_past_stop) or v_ego < min_speed:
+    if lead_present and not lead_past_stop:
       self._release_assist()
+      self._set_rejection_reason("lead")
+      return a_model
+
+    model_min_speed = RED_LIGHT_MIN_HOLD_SPEED if self.active else RED_LIGHT_MIN_ENGAGE_SPEED
+    if v_ego < model_min_speed:
+      self._release_assist()
+      self._set_rejection_reason("low_speed")
       return a_model
 
     velocity = getattr(getattr(model, "velocity", None), "x", [])
-    # Hand control straight back to the model on either acceleration signal. Do not
-    # debounce, fade, or retain map braking against a predicted green-light departure.
     if (a_model > MODEL_ACCEL_RELEASE_MIN
-        or self.model_predicts_acceleration(velocity, v_ego, min_speed)):
+        or self.model_predicts_acceleration(velocity, v_ego, model_min_speed)):
       self._release_assist()
+      self._set_rejection_reason("model_accel")
       return a_model
 
-    try:
-      min_model_decel = float(min_model_decel)
-    except (TypeError, ValueError):
-      min_model_decel = MODEL_SLOWING_MIN_DECEL
-    if not np.isfinite(min_model_decel):
-      min_model_decel = MODEL_SLOWING_MIN_DECEL
-    min_model_decel = float(np.clip(
-      min_model_decel, MODEL_SLOWING_MIN_DECEL_MIN, MODEL_SLOWING_MIN_DECEL_MAX,
-    ))
+    if mapped_stop is None:
+      self._release_assist()
+      self._set_rejection_reason("no_target")
+      return a_model
 
-    # The model trajectory remains the activation signal. Once active, briefly
-    # tolerate stop-intent dropouts while continuing to track required braking.
-    stop_intent = (
-      mapped_stop is not None
-      and self.model_predicts_stop_at_target(
-        model, v_ego, mapped_stop - mapped_buffer, min_model_decel, min_speed,
-      )
-    )
-    distance_to_target = max(0.0, mapped_stop - mapped_buffer) if mapped_stop is not None else 0.0
-    required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0)) if mapped_stop is not None else 0.0
-    map_stop_requested = stop_intent and required_decel >= RED_LIGHT_A_MIN
+    distance_to_target = max(0.0, mapped_stop - mapped_buffer)
+    required_decel = v_ego ** 2 / (2.0 * max(distance_to_target, 1.0))
+    stop_intent, rejection = self._model_stop_intent(model, v_ego, distance_to_target, model_min_speed)
 
-    if map_stop_requested:
-      self.disengage_timer = 0.0
-      self.active = True
-    elif self.active and mapped_stop is not None:
-      self.disengage_timer += max(0.0, float(self.dt))
-      if self.disengage_timer < MAP_STOP_DISENGAGE_DELAY:
-        # Keep the assist engaged for the debounce window. Recalculate braking
-        # from the moving target distance rather than freezing the previous output.
-        self.a_out = float(max(ACCEL_MIN, -required_decel))
+    if distance_to_target <= RED_LIGHT_NEAR_TARGET_DISTANCE:
+      if self.active:
+        self.disengage_timer = 0.0 if stop_intent else self.disengage_timer + max(0.0, float(self.dt))
+        if not stop_intent and self.disengage_timer >= MAP_STOP_DISENGAGE_DELAY:
+          self._release_assist()
+          self._set_rejection_reason(rejection or "position_mismatch")
+          return a_model
+        self.a_out = max(self.a_out, float(max(ACCEL_MIN, -required_decel)))
+        self._set_rejection_reason(None)
         return min(a_model, self.a_out)
-      self._release_assist()
-      return a_model
-    else:
-      self._release_assist()
+      self._set_rejection_reason("low_required")
       return a_model
 
+    if not stop_intent:
+      if self.active:
+        self.disengage_timer += max(0.0, float(self.dt))
+        if self.disengage_timer < MAP_STOP_DISENGAGE_DELAY:
+          self.a_out = float(max(ACCEL_MIN, -required_decel))
+          self._set_rejection_reason(None)
+          return min(a_model, self.a_out)
+        self._release_assist()
+      self._set_rejection_reason(rejection or "position_mismatch")
+      return a_model
+
+    if required_decel < RED_LIGHT_A_MIN:
+      if self.active:
+        self.disengage_timer += max(0.0, float(self.dt))
+        if self.disengage_timer < MAP_STOP_DISENGAGE_DELAY:
+          self.a_out = float(max(ACCEL_MIN, -required_decel))
+          self._set_rejection_reason(None)
+          return min(a_model, self.a_out)
+        self._release_assist()
+      self._set_rejection_reason("low_required")
+      return a_model
+
+    self.disengage_timer = 0.0
+    self.active = True
     self.a_out = float(max(ACCEL_MIN, -required_decel))
+    self._set_rejection_reason(None)
     return min(a_model, self.a_out)
 

@@ -459,9 +459,9 @@
                     }
                   },
                   "min": 0.1,
-                  "max": 5.0,
+                  "max": 5,
                   "step": 0.1,
-                  "unit": "m/s\u00b2",
+                  "unit": "m/s²",
                   "enablement": [
                     {
                       "type": "param",
@@ -494,8 +494,8 @@
                       "false": "(Offline Only)"
                     }
                   },
-                  "min": 0.0,
-                  "max": 1.0,
+                  "min": 0,
+                  "max": 1,
                   "step": 0.01,
                   "enablement": [
                     {
@@ -867,100 +867,6 @@
                 }
               ]
             }
-          ],
-          "sub_panels": [
-            {
-              "id": "map_stop_assist_settings",
-              "label": "Map Stop Assist Settings",
-              "trigger_key": "RedLightAssist",
-              "trigger_condition": {
-                "type": "param",
-                "key": "RedLightAssist",
-                "equals": true
-              },
-              "items": [
-                {
-                  "key": "RedLightAssistMinDecel",
-                  "widget": "option",
-                  "title": "Minimum Model Deceleration",
-                  "description": "Minimum average model-predicted deceleration over the next 1\u20132 seconds before Map Stop Assist can add braking. This is a trigger threshold, not a limit on available assist braking.",
-                  "min": 0.2,
-                  "max": 2.5,
-                  "step": 0.1,
-                  "unit": "m/s\u00b2",
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RedLightAssist",
-                      "equals": true
-                    },
-                    {
-                      "type": "not_engaged"
-                    }
-                  ]
-                },
-                {
-                  "key": "RedLightAssistMinSpeed",
-                  "widget": "option",
-                  "title": "Minimum Activation Speed",
-                  "description": "Map Stop Assist will not activate below this vehicle speed.",
-                  "min": 3.0,
-                  "max": 12.0,
-                  "step": 0.5,
-                  "unit": "m/s",
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RedLightAssist",
-                      "equals": true
-                    },
-                    {
-                      "type": "not_engaged"
-                    }
-                  ]
-                },
-                {
-                  "key": "RedLightAssistTrafficLightBuffer",
-                  "widget": "option",
-                  "title": "Traffic-Light Buffer",
-                  "description": "Stopping distance reserved before a mapped traffic signal.",
-                  "min": 5.0,
-                  "max": 30.0,
-                  "step": 1.0,
-                  "unit": "m",
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RedLightAssist",
-                      "equals": true
-                    },
-                    {
-                      "type": "not_engaged"
-                    }
-                  ]
-                },
-                {
-                  "key": "RedLightAssistStopLineBuffer",
-                  "widget": "option",
-                  "title": "Stop-Line Buffer",
-                  "description": "Stopping distance reserved before a mapped physical stop line.",
-                  "min": 0.0,
-                  "max": 15.0,
-                  "step": 0.5,
-                  "unit": "m",
-                  "enablement": [
-                    {
-                      "type": "param",
-                      "key": "RedLightAssist",
-                      "equals": true
-                    },
-                    {
-                      "type": "not_engaged"
-                    }
-                  ]
-                }
-              ]
-            }
           ]
         },
         {
@@ -1266,7 +1172,7 @@
                 {
                   "key": "SpeedLimitOffsetTier1",
                   "widget": "option",
-                  "title": "Per Speed - 0\u201350 km/h (0\u201331 mph)",
+                  "title": "Per Speed - 0–50 km/h (0–31 mph)",
                   "description": "Applies when the speed limit is 0 to 50 km/h (0 to 31 mph).",
                   "min": -30,
                   "max": 30,
@@ -1287,7 +1193,7 @@
                 {
                   "key": "SpeedLimitOffsetTier2",
                   "widget": "option",
-                  "title": "Per Speed - 51\u201360 km/h (32\u201337 mph)",
+                  "title": "Per Speed - 51–60 km/h (32–37 mph)",
                   "description": "Applies when the speed limit is 51 to 60 km/h (32 to 37 mph).",
                   "min": -30,
                   "max": 30,
@@ -1308,7 +1214,7 @@
                 {
                   "key": "SpeedLimitOffsetTier3",
                   "widget": "option",
-                  "title": "Per Speed - 61\u201380 km/h (38\u201350 mph)",
+                  "title": "Per Speed - 61–80 km/h (38–50 mph)",
                   "description": "Applies when the speed limit is 61 to 80 km/h (38 to 50 mph).",
                   "min": -30,
                   "max": 30,

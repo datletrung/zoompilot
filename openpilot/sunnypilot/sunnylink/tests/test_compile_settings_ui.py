@@ -123,26 +123,11 @@ class TestRefResolution(OpenpilotTestCase):
 
 
 class TestCruiseMapStopAssist(OpenpilotTestCase):
-  def test_map_stop_assist_and_tuning_are_exposed_in_cruise(self):
+  def test_map_stop_assist_exposes_only_master_toggle(self):
     cruise = next(panel for panel in compiled()["panels"] if panel["id"] == "cruise")
     section = next(section for section in cruise["sections"] if section["id"] == "map_stop_assist")
-    assert section["items"][0]["key"] == "RedLightAssist"
-
-    panel = next(panel for panel in section["sub_panels"] if panel["id"] == "map_stop_assist_settings")
-    assert panel["trigger_key"] == "RedLightAssist"
-    assert panel["trigger_condition"] == {"type": "param", "key": "RedLightAssist", "equals": True}
-
-    controls = {item["key"]: item for item in panel["items"]}
-    assert set(controls) == {
-      "RedLightAssistMinDecel",
-      "RedLightAssistMinSpeed",
-      "RedLightAssistTrafficLightBuffer",
-      "RedLightAssistStopLineBuffer",
-    }
-    assert (controls["RedLightAssistMinDecel"]["min"], controls["RedLightAssistMinDecel"]["max"]) == (0.2, 2.5)
-    assert (controls["RedLightAssistMinSpeed"]["min"], controls["RedLightAssistMinSpeed"]["max"]) == (3.0, 12.0)
-    assert (controls["RedLightAssistTrafficLightBuffer"]["min"], controls["RedLightAssistTrafficLightBuffer"]["max"]) == (5.0, 30.0)
-    assert (controls["RedLightAssistStopLineBuffer"]["min"], controls["RedLightAssistStopLineBuffer"]["max"]) == (0.0, 15.0)
+    assert [item["key"] for item in section["items"]] == ["RedLightAssist"]
+    assert not section.get("sub_panels")
 
 
 class TestCompiledShape(OpenpilotTestCase):
