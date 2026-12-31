@@ -32,9 +32,7 @@ MAP_STOP_MAX_DISTANCE = 250.0
 MODEL_SLOWING_EARLY_WINDOW = 0.5
 MODEL_SLOWING_LATE_WINDOW_START = 1.0
 MODEL_SLOWING_LOOKAHEAD = 2.0
-MODEL_SLOWING_MIN_DECEL = 1.0
-MODEL_SLOWING_MIN_DECEL_MIN = 0.2
-MODEL_SLOWING_MIN_DECEL_MAX = 2.5
+MODEL_SLOWING_MIN_DECEL = RED_LIGHT_MIN_MODEL_DECEL
 MODEL_ACCEL_RELEASE_MIN = 0.05
 MODEL_ACCEL_RELEASE_SPEED_DELTA = 0.3
 ASSIST_OUTPUT_EPSILON = 0.01
@@ -260,7 +258,6 @@ class RedLightAssist:
 
   @classmethod
   def model_predicts_stop_at_target(cls, model, v_ego, target_distance,
-                                    min_model_decel=RED_LIGHT_MIN_MODEL_DECEL,
                                     min_speed=RED_LIGHT_MIN_ENGAGE_SPEED):
     """Return whether the model predicts a stop at the mapped target."""
     return cls._model_stop_intent(model, v_ego, target_distance, min_speed)[0]

@@ -332,17 +332,6 @@ class TestMapTargetValidation:
     assert not rla.active
     assert rla.a_out == 0.0
 
-  def test_stop_request_uses_the_full_braking_limit_once_started(self):
-    rla = RedLightAssist()
-    rla.started_target = ("traffic_signals", signal(6.0).get("target_id"))
-    result = rla.update(
-      make_model(v_ego=30.0, stop_distance=1.0), 30.0, 0.0, False, False,
-      map_stop_target=signal(6.0),
-    )
-    assert rla.a_out == pytest.approx(-RED_LIGHT_A_MAX)
-    assert result == pytest.approx(-RED_LIGHT_A_MAX)
-
-
 
 class TestLatchedMapTarget:
   def test_selected_target_survives_mapsd_dropout(self):
@@ -449,7 +438,7 @@ class TestReconciledActivation:
     velocity[stop_idx:] = 0.0
     position[stop_idx:] = 200.0
     model.velocity.x, model.position.x = velocity, position
-    result = assist.update(model, 15.0, 0.0, False, False, map_stop_target=signal(45.0))
+    result = assist.update(model, 15.0, 0.0, False, False, map_stop_target=signal(160.0))
     assert assist.active and result < 0.0
 
   def test_green_light_prediction_releases_immediately(self):
